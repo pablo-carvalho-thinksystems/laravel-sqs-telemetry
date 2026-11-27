@@ -38,9 +38,9 @@ class RedisSpoolTransport implements Transport
             $payloads = [];
 
             foreach ($messages as $message) {
-                $encoded = json_encode($message);
+                $encoded = self::encode($message);
 
-                if ($encoded !== false) {
+                if ($encoded !== null) {
                     $payloads[] = $encoded;
                 }
             }
@@ -98,6 +98,31 @@ class RedisSpoolTransport implements Transport
         $key = config('sqs-telemetry.spool.key', 'sqs-telemetry:spool');
 
         return is_string($key) && $key !== '' ? $key : 'sqs-telemetry:spool';
+    }
+
+    /**
+     * Redis list holding messages SQS will never accept.
+     *
+     * @return string
+     */
+    public function deadKey(): string
+    {
+        return $this->key() . ':dead';
+    }
+
+    /**
+     * JSON for the spool. Invalid UTF-8 is substituted rather than allowed to
+     * fail the encode, which would drop the message without a trace.
+     *
+     * @param array $message
+     * @return string|null
+     */
+    public static function encode(array $message): ?string
+    {
+        $flags = defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0;
+        $encoded = json_encode($message, $flags);
+
+        return $encoded === false ? null : $encoded;
     }
 
     /**

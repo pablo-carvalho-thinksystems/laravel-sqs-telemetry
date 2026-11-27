@@ -7,6 +7,7 @@ namespace Pablocarvalho\SqsTelemetry\Handlers;
 use Illuminate\Support\Facades\Log;
 use Pablocarvalho\SqsTelemetry\Services\AiExceptionAnalyzer;
 use Pablocarvalho\SqsTelemetry\Services\CodeContextFetcher;
+use Pablocarvalho\SqsTelemetry\Services\ExceptionOrigin;
 use Pablocarvalho\SqsTelemetry\Services\ReportedExceptions;
 use Pablocarvalho\SqsTelemetry\Services\RequestSanitizer;
 use Pablocarvalho\SqsTelemetry\Services\Sampler;
@@ -81,33 +82,45 @@ class SqsExceptionHandler
 
         try {
             $request = request();
-            $context = $this->contextFetcher->fetchContext($e);
-            $aiReport = null;
 
-            if ($this->aiAnalyzer->isEnabled()) {
-                $aiReport = $this->aiAnalyzer->generateReport($e, $context);
-            }
-
-            $this->buffer->addException([
+            $data = [
                 'project'     => config('sqs-telemetry.project', 'laravel-app'),
                 'class'       => get_class($e),
-                'message'     => $this->toUtf8((string) $e->getMessage()),
+                'message'     => $this->toUtf8($this->sanitizer->exceptionMessage($e)),
                 'file'        => $e->getFile(),
                 'line'        => $e->getLine(),
-                'url'         => $request ? $request->fullUrl() : 'Console/Cli',
+                'url'         => $request ? $this->sanitizer->url((string) $request->fullUrl()) : 'Console/Cli',
                 'method'      => $request ? $request->method() : null,
                 'timestamp'   => now()->toIso8601String(),
+                'handled'     => ExceptionOrigin::wasHandled(),
                 'payload'     => $this->safeGetPayload($request),
                 'headers'     => $this->safeGetHeaders($request),
-                'ai_resolution_report' => $aiReport,
+                'ai_resolution_report' => null,
                 // Only capture the first 10 lines of the stack trace to not bloat the SQS message size
                 'stack_trace' => $this->toUtf8(implode("\n", array_slice(explode("\n", $e->getTraceAsString()), 0, 10))),
-            ]);
+            ];
+
+            if (! $this->aiAnalyzer->isEnabled()) {
+                $this->buffer->addException($data);
+
+                return;
+            }
+
+            // This method runs before the error response is rendered, so an
+            // API call made here is time the user spends waiting. The report
+            // is produced when the buffer drains instead — after the response
+            // is out — and merged into the entry then.
+            $this->buffer->addException($data, function () use ($e) {
+                $context = $this->contextFetcher->fetchContext($e);
+
+                return ['ai_resolution_report' => $this->aiAnalyzer->generateReport($e, $context)];
+            });
         } catch (Throwable $internalException) {
             Log::error('SqsTelemetry: Falha ao reportar exceção pro buffer.', [
                 'error' => $internalException->getMessage(),
                 'line'  => $internalException->getLine(),
                 'file'  => $internalException->getFile(),
+                '__sqs_telemetry' => true,
             ]);
         }
     }

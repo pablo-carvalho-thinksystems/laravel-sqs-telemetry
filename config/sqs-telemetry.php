@@ -49,12 +49,21 @@ return [
     | LocalStack). The SDK resolves the endpoint from the region and ignores the
     | queue URL's host, so local development needs this override.
     |
+    | The timeouts matter more than they look. The send happens while a PHP
+    | worker is still held by the request, and the AWS SDK's own defaults are
+    | no timeout and three retries: with the network to AWS hanging, every
+    | worker would park in the flush and telemetry would take the site down.
+    | Keep them short — a lost batch is the cheap failure.
+    |
     */
     'aws' => [
         'key'      => env('AWS_ACCESS_KEY_ID'),
         'secret'   => env('AWS_SECRET_ACCESS_KEY'),
         'region'   => env('AWS_DEFAULT_REGION', 'us-east-1'),
         'endpoint' => env('SQS_TELEMETRY_ENDPOINT'),
+        'connect_timeout' => env('SQS_TELEMETRY_CONNECT_TIMEOUT', 1.0), // seconds
+        'timeout'         => env('SQS_TELEMETRY_TIMEOUT', 3.0),         // seconds, whole call
+        'retries'         => env('SQS_TELEMETRY_RETRIES', 1),
     ],
 
     /*
@@ -104,6 +113,10 @@ return [
         // Bounds the list so a dead drainer cannot exhaust Redis. Oldest go
         // first, on the grounds that a backlog nobody shipped is stale anyway.
         'max_length' => env('SQS_TELEMETRY_SPOOL_MAX_LENGTH', 100000),
+        // Messages SQS will never accept (too large, malformed) are moved to
+        // `<key>:dead` instead of back onto the spool, where one of them would
+        // block everything behind it. 0 discards them outright.
+        'dead_max_length' => env('SQS_TELEMETRY_SPOOL_DEAD_MAX_LENGTH', 1000),
     ],
 
     /*
@@ -118,6 +131,19 @@ return [
     |
     */
     'flush_on_shutdown' => env('SQS_TELEMETRY_FLUSH_ON_SHUTDOWN', true),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Flush After Each Queued Job
+    |--------------------------------------------------------------------------
+    |
+    | A queue worker is one long process: `terminating()` fires when it exits,
+    | not when a job ends. With this on, the buffer ships at every job
+    | boundary, so exceptions and logs from a worker arrive as they happen
+    | instead of sitting in memory until the worker restarts.
+    |
+    */
+    'flush_after_job' => env('SQS_TELEMETRY_FLUSH_AFTER_JOB', true),
 
     /*
     |--------------------------------------------------------------------------
@@ -155,6 +181,9 @@ return [
         'max_timeline_events'   => env('SQS_TELEMETRY_MAX_TIMELINE_EVENTS', 200),
         'max_logs_per_request'  => env('SQS_TELEMETRY_MAX_LOGS_PER_REQUEST', 50),
         'max_message_bytes'     => env('SQS_TELEMETRY_MAX_MESSAGE_BYTES', 240000),
+        // Every recorded log line is its own SQS message. Raise this to
+        // `warning` or `error` on applications that log a lot.
+        'min_log_level'         => env('SQS_TELEMETRY_MIN_LOG_LEVEL', 'debug'),
     ],
 
     /*
@@ -193,6 +222,10 @@ return [
         'defer_request_to_flush' => env('SQS_TELEMETRY_DEFER_REQUEST', false),
         'fallback_to_shutdown' => env('SQS_TELEMETRY_FALLBACK_TO_SHUTDOWN', false),
         'finish_request_before_flush' => env('SQS_TELEMETRY_FINISH_REQUEST', false),
+        // Client IP and user agent are personal data. Turn them off where
+        // there is no use (or no legal basis) for keeping them.
+        'ip' => env('SQS_TELEMETRY_CAPTURE_IP', true),
+        'user_agent' => env('SQS_TELEMETRY_CAPTURE_USER_AGENT', true),
     ],
 
     /*
@@ -218,7 +251,17 @@ return [
     |
     | When enabled, the package will send the exception trace and code context
     | to an AI provider (default OpenAI) to generate a resolution report.
-    | Note: This happens synchronously and may add delay to the response.
+    |
+    | Be aware of what leaves the building: the exception message, file paths
+    | and ~30 lines of your source code around the failing line go to a third
+    | party.
+    |
+    | The call is made when the buffer drains, after the response is out, so
+    | the user does not wait on it — the PHP worker does, for up to `timeout`
+    | seconds. `throttle_seconds` allows one analysis per distinct exception
+    | (class, file, line) per window, so an outage that throws the same error
+    | on every request costs one API call, not thousands. It relies on the
+    | application's cache store.
     |
     */
     'ai' => [
@@ -227,6 +270,8 @@ return [
         'model'    => env('SQS_TELEMETRY_AI_MODEL', 'gpt-4o-mini'),
         'api_key'  => env('SQS_TELEMETRY_AI_API_KEY', ''),
         'api_url'  => env('SQS_TELEMETRY_AI_API_URL', 'https://api.openai.com/v1/chat/completions'),
+        'timeout'  => env('SQS_TELEMETRY_AI_TIMEOUT', 10),
+        'throttle_seconds' => env('SQS_TELEMETRY_AI_THROTTLE_SECONDS', 300),
     ],
 
     /*
@@ -241,10 +286,15 @@ return [
     | That is affordable while debugging a handful of queries and ruinous on a
     | stack that issues hundreds per request, so it stays off unless asked for.
     |
+    | `db_bindings` ships the values bound to every query, so the consumer can
+    | re-run it. Credentials are masked (see `redact` below); everything else
+    | — names, e-mails, whatever the application stores — goes as is. Turn it
+    | off where that is not acceptable.
+    |
     */
     'timeline' => [
         'db'          => env('SQS_TELEMETRY_TIMELINE_DB', true),
-        'db_bindings' => true,
+        'db_bindings' => env('SQS_TELEMETRY_TIMELINE_DB_BINDINGS', true),
         'db_source_location' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE', false),
         'http'        => env('SQS_TELEMETRY_TIMELINE_HTTP', true),
         'cache'       => env('SQS_TELEMETRY_TIMELINE_CACHE', true),
@@ -272,6 +322,20 @@ return [
     |
     */
     'redact' => [
+        // Everything that is not a query binding — request payload, headers,
+        // URL query strings, log context, cache keys — shares this list.
+        // Matching is by substring on the lower-cased name with `-` read as
+        // `_`, at any depth: `token` covers `_token`, `access_token`,
+        // `X-CSRF-Token` and `user[remember_token]`.
+        'keys' => [
+            'password', 'passwd', 'secret', 'token', 'api_key', 'apikey',
+            'authorization', 'cookie', 'session', 'signature', 'credential',
+            'private_key', 'php_auth_pw', 'card_number', 'cardnumber', 'cvv', 'cvc',
+            'cpf', 'cnpj',
+        ],
+        // Adds to `keys` without republishing this file (comma separated).
+        'extra_keys' => env('SQS_TELEMETRY_REDACT_KEYS', ''),
+
         'columns' => [
             'password', 'passwd', 'secret', 'token', 'api_key', 'apikey',
             'recovery_code', 'cpf', 'cnpj', 'card_number', 'credit_card', 'cvv',

@@ -12,6 +12,20 @@ use Throwable;
 class SqsClientService implements Transport
 {
     /**
+     * Top-level fields dropped, in this order, from a message that does not
+     * fit. The timeline goes first: it is both the largest field and the most
+     * expendable one.
+     *
+     * @var array<int, string>
+     */
+    protected $sheddable = ['timeline', 'payload', 'headers', 'ai_resolution_report', 'context', 'stack_trace'];
+
+    /**
+     * Longest a string field may stay once shedding alone was not enough.
+     */
+    const TRUNCATED_STRING_BYTES = 2000;
+
+    /**
      * @var SqsClient|null
      */
     protected $client;
@@ -28,7 +42,21 @@ class SqsClientService implements Transport
 
     public function __construct()
     {
-        $this->queueUrl = config('sqs-telemetry.queue.url', '');
+        $this->queueUrl = (string) config('sqs-telemetry.queue.url', '');
+    }
+
+    /**
+     * Whether sending can do anything at all.
+     *
+     * Without a queue URL, or with telemetry disabled, a send is a silent
+     * no-op. Callers that would act on "nothing was rejected" — the spool
+     * drainer, which would empty the spool into the void — must ask first.
+     *
+     * @return bool
+     */
+    public function isConfigured(): bool
+    {
+        return ! empty($this->queueUrl) && (bool) config('sqs-telemetry.enabled', true);
     }
 
     /**
@@ -52,12 +80,9 @@ class SqsClientService implements Transport
 
         $this->clientResolved = true;
 
-        if (empty($this->queueUrl) || !config('sqs-telemetry.enabled', true)) {
+        if (! $this->isConfigured()) {
             $this->client = null;
 
-            // Ponto cego classico: sem URL de fila ou desabilitado, o envio vira
-            // no-op — send() devolve [] e o drainer marca tudo como enviado,
-            // esvaziando o spool sem que nada chegue na fila.
             TelemetryLog::step('sqs.client.skip', [
                 'reason' => empty($this->queueUrl) ? 'queue.url vazia' : 'enabled=false',
                 'queue_url_set' => ! empty($this->queueUrl),
@@ -68,30 +93,7 @@ class SqsClientService implements Transport
         }
 
         try {
-            $config = [
-                'version' => 'latest',
-                'region'  => config('sqs-telemetry.aws.region', 'us-east-1'),
-            ];
-
-            // The SDK resolves the endpoint from the region, not from the queue
-            // URL, so an SQS-compatible server (ElasticMQ, LocalStack) is only
-            // reachable by overriding it explicitly.
-            $endpoint = config('sqs-telemetry.aws.endpoint');
-
-            if (! empty($endpoint)) {
-                $config['endpoint'] = $endpoint;
-                $config['use_path_style_endpoint'] = true;
-            }
-
-            $key = config('sqs-telemetry.aws.key');
-            $secret = config('sqs-telemetry.aws.secret');
-
-            if (!empty($key) && !empty($secret)) {
-                $config['credentials'] = [
-                    'key'    => $key,
-                    'secret' => $secret,
-                ];
-            }
+            $config = $this->clientConfig();
 
             $this->client = new SqsClient($config);
 
@@ -100,6 +102,8 @@ class SqsClientService implements Transport
                 'endpoint' => $config['endpoint'] ?? '(aws default)',
                 'has_credentials' => isset($config['credentials']),
                 'queue_url' => $this->queueUrl,
+                'http' => $config['http'],
+                'retries' => $config['retries'],
             ]);
         } catch (Throwable $e) {
             Log::error('SqsTelemetry: Failed to initialize SQS Client', [
@@ -110,6 +114,51 @@ class SqsClientService implements Transport
         }
 
         return $this->client;
+    }
+
+    /**
+     * Options the SQS client is built with.
+     *
+     * @return array<string, mixed>
+     */
+    protected function clientConfig(): array
+    {
+        $config = [
+            'version' => 'latest',
+            'region'  => config('sqs-telemetry.aws.region', 'us-east-1'),
+            // The SDK's defaults are no timeout at all and three retries.
+            // This call runs while a PHP worker is still held by the
+            // request, so an unreachable AWS endpoint would park every
+            // worker indefinitely — telemetry taking the site down. A
+            // lost batch is the cheaper failure by far.
+            'http' => [
+                'connect_timeout' => max(0.1, (float) config('sqs-telemetry.aws.connect_timeout', 1.0)),
+                'timeout' => max(0.1, (float) config('sqs-telemetry.aws.timeout', 3.0)),
+            ],
+            'retries' => max(0, (int) config('sqs-telemetry.aws.retries', 1)),
+        ];
+
+        // The SDK resolves the endpoint from the region, not from the queue
+        // URL, so an SQS-compatible server (ElasticMQ, LocalStack) is only
+        // reachable by overriding it explicitly.
+        $endpoint = config('sqs-telemetry.aws.endpoint');
+
+        if (! empty($endpoint)) {
+            $config['endpoint'] = $endpoint;
+            $config['use_path_style_endpoint'] = true;
+        }
+
+        $key = config('sqs-telemetry.aws.key');
+        $secret = config('sqs-telemetry.aws.secret');
+
+        if (!empty($key) && !empty($secret)) {
+            $config['credentials'] = [
+                'key'    => $key,
+                'secret' => $secret,
+            ];
+        }
+
+        return $config;
     }
 
     /**
@@ -137,18 +186,41 @@ class SqsClientService implements Transport
      * `SendMessageBatch` answers 200 with a `Failed` list when individual
      * entries are rejected — throttling, or an entry the service dislikes. The
      * call does not throw, so ignoring the response loses those messages
-     * without a trace. Callers that can retry (the spool drainer) get them
-     * back; callers that cannot at least get a log line.
+     * without a trace. Callers that cannot retry at least get a log line;
+     * callers that can (the spool drainer) should use {@see sendReport()},
+     * which also says which of them are worth retrying.
      *
      * @param array<int, array<string, mixed>> $messages
      * @return array<int, array<string, mixed>> Messages that were not accepted.
      */
     public function send(array $messages): array
     {
+        $report = $this->sendReport($messages);
+
+        return array_merge($report['retryable'], $report['permanent']);
+    }
+
+    /**
+     * Send messages and classify the ones that did not arrive.
+     *
+     * - `retryable`: the call failed, or SQS refused the entry for a reason
+     *   on its side (throttling, an internal error). Sending again may work.
+     * - `permanent`: the entry itself is the problem — it cannot be encoded,
+     *   does not fit even after shedding, or SQS flagged it `SenderFault`.
+     *   Sending it again fails the same way forever, so a caller that requeues
+     *   it turns one bad message into a blocked queue.
+     *
+     * @param array<int, array<string, mixed>> $messages
+     * @return array{retryable: array<int, array<string, mixed>>, permanent: array<int, array<string, mixed>>}
+     */
+    public function sendReport(array $messages): array
+    {
+        $report = ['retryable' => [], 'permanent' => []];
+
         // Check the payload first: an empty batch must not be a reason to build
         // the AWS client (see client()).
         if (empty($messages)) {
-            return [];
+            return $report;
         }
 
         TelemetryLog::step('sqs.send.begin', [
@@ -158,22 +230,32 @@ class SqsClientService implements Transport
 
         $client = $this->client();
 
-        if (!$client) {
+        if (! $client) {
+            if ($this->isConfigured()) {
+                // Configured but the client could not be built (already
+                // logged). Nothing was sent, and that may well be transient.
+                $report['retryable'] = array_values($messages);
+
+                return $report;
+            }
+
             TelemetryLog::step('sqs.send.no_client', [
                 'discarded' => count($messages),
                 'hint' => 'sem cliente SQS: mensagens NAO enviadas (queue.url vazia ou enabled=false)',
             ], 'warning');
 
-            return [];
+            return $report;
         }
 
-        $rejected = [];
+        // Messages not yet known to have arrived or to be hopeless. Whatever
+        // is still here if the call throws is what has to be retried.
+        $unsettled = $messages;
 
         try {
-            // SQS caps a SendMessageBatch call at 256 KB across every entry, so
-            // a batch is bounded by total bytes as well as by message count. A
-            // single oversized timeline would otherwise fail the whole call and
-            // take nine healthy messages down with it.
+            // SQS caps a SendMessageBatch call by total bytes across every
+            // entry, so a batch is bounded by size as well as by count. A
+            // single oversized timeline would otherwise fail the whole call
+            // and take nine healthy messages down with it.
             $maxBytes = (int) config('sqs-telemetry.limits.max_message_bytes', 240000);
 
             $entries = [];
@@ -184,8 +266,8 @@ class SqsClientService implements Transport
                 $body = $this->encodeWithinLimit($message, $maxBytes);
 
                 if ($body === null) {
-                    // Could not be encoded at any size; retrying will not help.
-                    $rejected[] = $message;
+                    $report['permanent'][] = $message;
+                    unset($unsettled[$index]);
 
                     continue;
                 }
@@ -193,7 +275,12 @@ class SqsClientService implements Transport
                 $size = strlen($body);
 
                 if ($entries !== [] && ($bytes + $size) > $maxBytes) {
-                    $rejected = array_merge($rejected, $this->dispatch($client, $entries, $byEntryId));
+                    $report = $this->dispatch($client, $entries, $byEntryId, $report);
+
+                    foreach ($byEntryId as $sent) {
+                        unset($unsettled[$sent['index']]);
+                    }
+
                     $entries = [];
                     $byEntryId = [];
                     $bytes = 0;
@@ -205,12 +292,16 @@ class SqsClientService implements Transport
                     'Id' => $entryId,
                     'MessageBody' => $body,
                 ];
-                $byEntryId[$entryId] = $message;
+                $byEntryId[$entryId] = ['index' => $index, 'message' => $message];
                 $bytes += $size;
             }
 
             if ($entries !== []) {
-                $rejected = array_merge($rejected, $this->dispatch($client, $entries, $byEntryId));
+                $report = $this->dispatch($client, $entries, $byEntryId, $report);
+
+                foreach ($byEntryId as $sent) {
+                    unset($unsettled[$sent['index']]);
+                }
             }
         } catch (Throwable $e) {
             // Fails gracefully so it doesn't crash the host application during terminating()
@@ -220,26 +311,33 @@ class SqsClientService implements Transport
                 '__sqs_telemetry' => true,
             ]);
 
-            // The whole call failed, so nothing in it arrived.
-            return $messages;
+            // Only what the failed call was carrying: earlier sub-batches
+            // that did go through must not be sent twice.
+            $report['retryable'] = array_merge($report['retryable'], array_values($unsettled));
+
+            return $report;
         }
 
         TelemetryLog::step('sqs.send.done', [
-            'sent' => count($messages) - count($rejected),
-            'rejected' => count($rejected),
+            'sent' => count($messages) - count($report['retryable']) - count($report['permanent']),
+            'retryable' => count($report['retryable']),
+            'permanent' => count($report['permanent']),
         ]);
 
-        return $rejected;
+        return $report;
     }
 
     /**
-     * Send one batch of already-encoded entries.
+     * Send one batch of already-encoded entries and fold the refusals into
+     * the running report.
      *
-     * @param SqsClient $client
-     * @param array $entries
-     * @return void
+     * @param SqsClient|mixed $client
+     * @param array<int, array<string, string>> $entries
+     * @param array<string, array{index: int|string, message: array}> $byEntryId
+     * @param array{retryable: array, permanent: array} $report
+     * @return array{retryable: array, permanent: array}
      */
-    protected function dispatch($client, array $entries, array $byEntryId = []): array
+    protected function dispatch($client, array $entries, array $byEntryId, array $report): array
     {
         $result = $client->sendMessageBatch([
             'QueueUrl' => $this->queueUrl,
@@ -249,10 +347,8 @@ class SqsClientService implements Transport
         $failed = $result['Failed'] ?? [];
 
         if (! is_array($failed) || $failed === []) {
-            return [];
+            return $report;
         }
-
-        $rejected = [];
 
         foreach ($failed as $failure) {
             // O motivo real de o SQS recusar uma entrada (throttling, payload,
@@ -265,20 +361,23 @@ class SqsClientService implements Transport
 
             $id = $failure['Id'] ?? null;
 
-            if ($id !== null && isset($byEntryId[$id])) {
-                $rejected[] = $byEntryId[$id];
+            if ($id === null || ! isset($byEntryId[$id])) {
+                continue;
             }
+
+            $bucket = ! empty($failure['SenderFault']) ? 'permanent' : 'retryable';
+            $report[$bucket][] = $byEntryId[$id]['message'];
         }
 
-        return $rejected;
+        return $report;
     }
 
     /**
      * Encode a message, shedding its bulkiest fields until it fits.
      *
-     * The timeline goes first because it is both the largest field and the most
-     * expendable one — the request or exception it describes is still worth
-     * shipping without it.
+     * Shedding alone is not enough for a message whose weight sits in a field
+     * that cannot be dropped — a log line with a 300 KB `message`. Those have
+     * their long strings cut, so that what cannot ship whole still ships.
      *
      * @param array $message
      * @param int $maxBytes
@@ -286,9 +385,9 @@ class SqsClientService implements Transport
      */
     protected function encodeWithinLimit(array $message, int $maxBytes): ?string
     {
-        $body = json_encode($message);
+        $body = $this->encode($message);
 
-        if ($body === false) {
+        if ($body === null) {
             return null;
         }
 
@@ -296,19 +395,17 @@ class SqsClientService implements Transport
             return $body;
         }
 
-        foreach (['timeline', 'payload', 'headers', 'stack_trace', 'ai_resolution_report'] as $field) {
-            if (! array_key_exists($field, $message)) {
+        foreach ($this->sheddable as $field) {
+            if (! array_key_exists($field, $message) || $message[$field] === null) {
                 continue;
             }
 
             $message[$field] = null;
-            $message['truncated_fields'] = isset($message['truncated_fields'])
-                ? $message['truncated_fields'] . ',' . $field
-                : $field;
+            $message = $this->markTruncated($message, $field);
 
-            $body = json_encode($message);
+            $body = $this->encode($message);
 
-            if ($body === false) {
+            if ($body === null) {
                 return null;
             }
 
@@ -317,6 +414,63 @@ class SqsClientService implements Transport
             }
         }
 
-        return strlen($body) <= $maxBytes ? $body : null;
+        foreach ($message as $field => $value) {
+            if ($field === 'truncated_fields') {
+                continue;
+            }
+
+            if (is_string($value) && strlen($value) > self::TRUNCATED_STRING_BYTES) {
+                $message[$field] = $this->cut($value, self::TRUNCATED_STRING_BYTES) . '…[truncated]';
+                $message = $this->markTruncated($message, (string) $field);
+            } elseif (is_array($value) || is_object($value)) {
+                $message[$field] = null;
+                $message = $this->markTruncated($message, (string) $field);
+            }
+        }
+
+        $body = $this->encode($message);
+
+        return $body !== null && strlen($body) <= $maxBytes ? $body : null;
+    }
+
+    /**
+     * @param array $message
+     * @return string|null
+     */
+    protected function encode(array $message): ?string
+    {
+        // A stray Latin-1 byte in a log line or a URL is no reason to lose the
+        // message: it is replaced with U+FFFD rather than failing the encode.
+        $flags = defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0;
+
+        $body = json_encode($message, $flags);
+
+        return $body === false ? null : $body;
+    }
+
+    /**
+     * @param array $message
+     * @param string $field
+     * @return array
+     */
+    protected function markTruncated(array $message, string $field): array
+    {
+        $message['truncated_fields'] = isset($message['truncated_fields']) && is_string($message['truncated_fields'])
+            ? $message['truncated_fields'] . ',' . $field
+            : $field;
+
+        return $message;
+    }
+
+    /**
+     * @param string $value
+     * @param int $bytes
+     * @return string
+     */
+    protected function cut(string $value, int $bytes): string
+    {
+        // mb_strcut never splits a multibyte character; a plain substr can,
+        // and half a character would be replaced at encode time anyway.
+        return function_exists('mb_strcut') ? mb_strcut($value, 0, $bytes, 'UTF-8') : substr($value, 0, $bytes);
     }
 }

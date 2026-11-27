@@ -72,10 +72,10 @@ class ServerRequestSnapshot
 
         return [
             'project' => $project,
-            'url' => $this->url(),
+            'url' => $this->sanitizer->url($this->url()),
             'method' => $this->server('REQUEST_METHOD', 'GET'),
-            'ip' => $this->server('REMOTE_ADDR'),
-            'user_agent' => $this->server('HTTP_USER_AGENT'),
+            'ip' => config('sqs-telemetry.capture.ip', true) ? $this->server('REMOTE_ADDR') : null,
+            'user_agent' => config('sqs-telemetry.capture.user_agent', true) ? $this->server('HTTP_USER_AGENT') : null,
             'status_code' => is_int($status) ? $status : null,
             'execution_time' => $this->executionTime(),
             'timestamp' => now()->toIso8601String(),

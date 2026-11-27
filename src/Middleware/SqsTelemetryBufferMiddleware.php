@@ -69,10 +69,12 @@ class SqsTelemetryBufferMiddleware
 
         $base = [
             'project'    => config('sqs-telemetry.project', 'laravel-app'),
-            'url'        => $request->fullUrl(),
+            'url'        => $this->sanitizer->url((string) $request->fullUrl()),
             'method'     => $request->method(),
-            'ip'         => $request->ip(),
-            'user_agent' => $request->userAgent(),
+            // Both are personal data; a host that has no use for them can
+            // keep them out of the queue altogether.
+            'ip'         => config('sqs-telemetry.capture.ip', true) ? $request->ip() : null,
+            'user_agent' => config('sqs-telemetry.capture.user_agent', true) ? $request->userAgent() : null,
             'timestamp'  => now()->toIso8601String(),
             'payload'    => $this->sanitizer->payload($request->all()),
             'headers'    => $this->sanitizer->headers($request->headers->all()),

@@ -18,7 +18,18 @@ use Throwable;
 class ReportedExceptions
 {
     /**
-     * @var array<string, bool>
+     * Upper bound on remembered exceptions, for processes that never flush.
+     */
+    const MAX_TRACKED = 200;
+
+    /**
+     * The claimed exceptions themselves, keyed by object hash.
+     *
+     * Holding the object is the point: PHP hands a freed object's hash to the
+     * next object allocated, so a registry of bare hashes mistakes every new
+     * exception thrown in a loop for the one it just forgot.
+     *
+     * @var array<string, Throwable>
      */
     protected $seen = [];
 
@@ -36,7 +47,13 @@ class ReportedExceptions
             return false;
         }
 
-        $this->seen[$key] = true;
+        if (count($this->seen) >= self::MAX_TRACKED) {
+            // Forgetting the oldest risks, at worst, one duplicate message —
+            // which the consumer already deduplicates.
+            array_shift($this->seen);
+        }
+
+        $this->seen[$key] = $e;
 
         return true;
     }

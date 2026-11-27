@@ -22,6 +22,13 @@ class RequestIdentity
     protected $id;
 
     /**
+     * Id in use when reset() last ran.
+     *
+     * @var string|null
+     */
+    protected $previous;
+
+    /**
      * Identifier for the current request, created on first use.
      *
      * @return string
@@ -38,11 +45,34 @@ class RequestIdentity
     /**
      * Drop the identifier so the next request gets its own.
      *
+     * The dropped id is remembered: in a classic SAPI `terminating()` resets
+     * this before the shutdown fallback records the request entry, and that
+     * entry belongs to the same request as everything already shipped.
+     *
      * @return void
      */
     public function reset(): void
     {
+        if ($this->id !== null) {
+            $this->previous = $this->id;
+        }
+
         $this->id = null;
+    }
+
+    /**
+     * Pick the last request's id back up, if this one has not started its own.
+     *
+     * For the shutdown capture path only — the one place that runs after the
+     * reset but still on behalf of the same request.
+     *
+     * @return void
+     */
+    public function resume(): void
+    {
+        if ($this->id === null && $this->previous !== null) {
+            $this->id = $this->previous;
+        }
     }
 
     /**

@@ -26,16 +26,44 @@ class TimelineContext
         $this->flush();
 
         // LARAVEL_START is defined by Laravel on boot.
-        $startTime = defined('LARAVEL_START') ? LARAVEL_START : microtime(true);
-        $timeString = \DateTime::createFromFormat('U.u', sprintf('%.6f', $startTime));
+        $startTime = defined('LARAVEL_START') ? (float) LARAVEL_START : microtime(true);
 
-        $this->addEvent(
-            'request_start',
-            'Request started',
-            0.0,
-            [],
-            $timeString ? $timeString->format('Y-m-d\TH:i:s.uP') : now()->toIso8601String()
-        );
+        $this->addEvent('request_start', 'Request started', 0.0, [], self::timestamp($startTime));
+    }
+
+    /**
+     * ISO 8601 timestamp with microseconds, in the application's timezone.
+     *
+     * Events inside one request are milliseconds apart, so a timestamp
+     * truncated to the second cannot place them. Built with `date()` rather
+     * than Carbon because this runs once per query, cache hit and log line.
+     *
+     * @param float|null $at Unix time with fraction; defaults to now.
+     * @return string
+     */
+    public static function timestamp(?float $at = null): string
+    {
+        $at = $at ?? microtime(true);
+        $seconds = (int) floor($at);
+        $micros = (int) round(($at - $seconds) * 1000000);
+
+        if ($micros >= 1000000) {
+            $seconds++;
+            $micros = 0;
+        }
+
+        return date('Y-m-d\TH:i:s', $seconds) . sprintf('.%06d', $micros) . date('P', $seconds);
+    }
+
+    /**
+     * Number of events currently held, for callers that want only the events
+     * recorded after a given point.
+     *
+     * @return int
+     */
+    public function count(): int
+    {
+        return count($this->timeline);
     }
 
     /**
@@ -62,7 +90,7 @@ class TimelineContext
             'description' => $description,
             'duration_ms' => round($durationMs, 2),
             'context' => $context,
-            'timestamp' => $timestamp ?? now()->toIso8601String(),
+            'timestamp' => $timestamp ?? self::timestamp(),
         ];
     }
 
@@ -86,7 +114,7 @@ class TimelineContext
             'description' => "Timeline truncated: {$this->droppedEvents} event(s) dropped",
             'duration_ms' => 0.0,
             'context'     => ['dropped' => $this->droppedEvents],
-            'timestamp'   => now()->toIso8601String(),
+            'timestamp'   => self::timestamp(),
         ];
 
         return $timeline;

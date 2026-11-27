@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Pablocarvalho\SqsTelemetry\Services;
 
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Throwable;
 
@@ -60,9 +61,13 @@ class AiExceptionAnalyzer
             return null;
         }
 
+        if (! $this->claimBudget($e)) {
+            return null;
+        }
+
         try {
             $prompt = $this->buildPrompt($e, $context);
-            
+
             // For now, only OpenAI structure is officially supported, but can easily be extended later
             if ($this->provider === 'openai') {
                 return $this->callOpenAI($prompt);
@@ -73,6 +78,37 @@ class AiExceptionAnalyzer
         }
 
         return null;
+    }
+
+    /**
+     * Whether this exception may spend an API call right now.
+     *
+     * One analysis per distinct exception (class, file, line) per window.
+     * Without it an outage — the database down, every request throwing the
+     * same thing — becomes one paid, multi-second API call per request, for
+     * a report identical to the first.
+     *
+     * Fails closed: if the cache cannot be reached there is no way to know
+     * what was already analysed, and skipping a report is the cheap mistake.
+     *
+     * @param Throwable $e
+     * @return bool
+     */
+    protected function claimBudget(Throwable $e): bool
+    {
+        $window = (int) config('sqs-telemetry.ai.throttle_seconds', 300);
+
+        if ($window <= 0) {
+            return true;
+        }
+
+        try {
+            $fingerprint = sha1(get_class($e) . '|' . $e->getFile() . '|' . $e->getLine());
+
+            return (bool) Cache::add('sqs-telemetry:ai:' . $fingerprint, 1, $window);
+        } catch (Throwable $cacheFailure) {
+            return false;
+        }
     }
 
     /**
@@ -119,7 +155,7 @@ class AiExceptionAnalyzer
     protected function callOpenAI(string $prompt): ?string
     {
         $response = Http::withToken($this->apiKey)
-            ->timeout(10) // Small timeout to not freeze the app forever
+            ->timeout(max(1, (int) config('sqs-telemetry.ai.timeout', 10)))
             ->post($this->apiUrl, [
                 'model' => $this->model,
                 'messages' => [

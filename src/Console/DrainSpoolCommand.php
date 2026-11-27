@@ -19,6 +19,11 @@ use Throwable;
  */
 class DrainSpoolCommand extends Command
 {
+    // Literal exit codes: `Command::SUCCESS`/`FAILURE` only exist from
+    // symfony/console 5.1, and this package still installs on Laravel 6.
+    const EXIT_OK = 0;
+    const EXIT_FAILED = 1;
+
     /**
      * @var string
      */
@@ -39,14 +44,46 @@ class DrainSpoolCommand extends Command
      */
     protected $discarded = 0;
 
+    /**
+     * Entries SQS will never accept, moved to the dead list.
+     *
+     * @var int
+     */
+    protected $dead = 0;
+
+    /**
+     * Set by SIGTERM/SIGINT so the loop stops between batches.
+     *
+     * @var bool
+     */
+    protected $shouldStop = false;
+
     public function handle(RedisSpoolTransport $spool, SqsClientService $sqs): int
     {
+        // Without a queue URL (or with telemetry disabled on this host) a send
+        // is a no-op that reports nothing rejected. Draining then would pop
+        // every message and deliver none of them.
+        if (! $sqs->isConfigured()) {
+            $this->error(
+                'SQS não configurado neste host (SQS_TELEMETRY_QUEUE_URL vazia ou SQS_TELEMETRY_ENABLED=false). '
+                . 'O spool foi mantido intacto.'
+            );
+
+            TelemetryLog::step('drain.not_configured', [
+                'hint' => 'drain abortado antes de retirar qualquer mensagem do spool',
+            ], 'error');
+
+            return self::EXIT_FAILED;
+        }
+
         $key = $spool->key();
         $connection = Redis::connection($spool->connectionName());
         $batchSize = min(10, max(1, (int) config('sqs-telemetry.batch_size', 10)));
         $limit = (int) $this->option('limit');
         $daemon = (bool) $this->option('daemon');
         $sleep = max(1, (int) $this->option('sleep'));
+
+        $this->listenForSignals();
 
         $shipped = 0;
 
@@ -57,7 +94,7 @@ class DrainSpoolCommand extends Command
             'daemon' => $daemon,
         ]);
 
-        do {
+        while (! $this->shouldStop) {
             $batch = $this->pop($connection, $key, $batchSize);
 
             if ($batch === []) {
@@ -71,35 +108,7 @@ class DrainSpoolCommand extends Command
             }
 
             try {
-                // SQS can reject individual entries while answering 200, so
-                // only what it refused goes back on the spool. The rest is
-                // already in the queue and must not be sent twice.
-                $rejected = $sqs->send($batch);
-                $shipped += count($batch) - count($rejected);
-
-                TelemetryLog::step('drain.batch', [
-                    'popped' => count($batch),
-                    'sent' => count($batch) - count($rejected),
-                    'rejected' => count($rejected),
-                ]);
-
-                if ($rejected !== []) {
-                    $this->requeue($connection, $key, $rejected);
-                    $this->error(sprintf(
-                        'O SQS recusou %d de %d mensagens; devolvidas ao spool.',
-                        count($rejected),
-                        count($batch)
-                    ));
-
-                    TelemetryLog::step('drain.rejected', [
-                        'rejected' => count($rejected),
-                        'of' => count($batch),
-                        'requeued' => true,
-                        'hint' => 'SQS respondeu 200 mas recusou entradas — ver sqs.batch.rejected acima',
-                    ], 'warning');
-
-                    return self::FAILURE;
-                }
+                $report = $sqs->sendReport($batch);
             } catch (Throwable $e) {
                 // Put the batch back so a transient AWS failure does not lose
                 // telemetry, then stop: retrying immediately would just spin.
@@ -113,13 +122,51 @@ class DrainSpoolCommand extends Command
                     'hint' => 'falha de rede/credencial/permissao no envio ao SQS',
                 ], 'error');
 
-                return self::FAILURE;
+                return self::EXIT_FAILED;
+            }
+
+            $retryable = $report['retryable'];
+            $permanent = $report['permanent'];
+            $shipped += count($batch) - count($retryable) - count($permanent);
+
+            TelemetryLog::step('drain.batch', [
+                'popped' => count($batch),
+                'sent' => count($batch) - count($retryable) - count($permanent),
+                'retryable' => count($retryable),
+                'permanent' => count($permanent),
+            ]);
+
+            // A message SQS will never take must not go back on the spool: it
+            // would be popped first on the next run, fail the same way, and
+            // block everything queued behind it. It is parked instead.
+            if ($permanent !== []) {
+                $this->bury($connection, $spool, $permanent);
+            }
+
+            if ($retryable !== []) {
+                // Only what was refused goes back. The rest is already in the
+                // queue and must not be sent twice.
+                $this->requeue($connection, $key, $retryable);
+                $this->error(sprintf(
+                    'O SQS recusou %d de %d mensagens; devolvidas ao spool.',
+                    count($retryable),
+                    count($batch)
+                ));
+
+                TelemetryLog::step('drain.rejected', [
+                    'rejected' => count($retryable),
+                    'of' => count($batch),
+                    'requeued' => true,
+                    'hint' => 'falha transitoria (rede, throttling) — ver sqs.batch.rejected acima',
+                ], 'warning');
+
+                return self::EXIT_FAILED;
             }
 
             if (! $daemon && $limit > 0 && $shipped >= $limit) {
                 break;
             }
-        } while (true);
+        }
 
         $this->info("Telemetria enviada: {$shipped} mensagem(ns).");
 
@@ -127,13 +174,52 @@ class DrainSpoolCommand extends Command
             $this->warn("Descartadas por conteúdo ilegível: {$this->discarded}.");
         }
 
+        if ($this->dead > 0) {
+            $this->warn(sprintf(
+                'Recusadas em definitivo pelo SQS: %d (guardadas em %s para inspeção).',
+                $this->dead,
+                $spool->deadKey()
+            ));
+        }
+
         TelemetryLog::step('drain.done', [
             'shipped' => $shipped,
             'discarded_unreadable' => $this->discarded,
+            'dead' => $this->dead,
             'spool_remaining' => $connection->llen($key),
         ]);
 
-        return self::SUCCESS;
+        return self::EXIT_OK;
+    }
+
+    /**
+     * Stop between batches on SIGTERM/SIGINT.
+     *
+     * A batch lives only in this process between the pop and the send, so a
+     * process killed there loses it. Finishing the batch in hand before
+     * exiting closes that window for every orderly stop (deploy, supervisor
+     * restart, Ctrl+C).
+     *
+     * @return void
+     */
+    protected function listenForSignals(): void
+    {
+        if (! function_exists('pcntl_async_signals') || ! function_exists('pcntl_signal')) {
+            return;
+        }
+
+        try {
+            pcntl_async_signals(true);
+
+            $stop = function (): void {
+                $this->shouldStop = true;
+            };
+
+            pcntl_signal(SIGTERM, $stop);
+            pcntl_signal(SIGINT, $stop);
+        } catch (Throwable $e) {
+            // Signals are a refinement; draining works without them.
+        }
     }
 
     /**
@@ -181,9 +267,9 @@ class DrainSpoolCommand extends Command
             $payloads = [];
 
             foreach (array_reverse($batch) as $message) {
-                $encoded = json_encode($message);
+                $encoded = RedisSpoolTransport::encode($message);
 
-                if ($encoded !== false) {
+                if ($encoded !== null) {
                     $payloads[] = $encoded;
                 }
             }
@@ -193,6 +279,56 @@ class DrainSpoolCommand extends Command
             }
         } catch (Throwable $e) {
             // The batch is lost. Nothing further to try.
+        }
+    }
+
+    /**
+     * Park messages that can never be delivered, bounded so the dead list
+     * cannot become the memory problem the spool cap exists to prevent.
+     *
+     * @param mixed $connection
+     * @param RedisSpoolTransport $spool
+     * @param array<int, array<string, mixed>> $messages
+     * @return void
+     */
+    protected function bury($connection, RedisSpoolTransport $spool, array $messages): void
+    {
+        $this->dead += count($messages);
+
+        $this->warn(sprintf(
+            '%d mensagem(ns) recusada(s) em definitivo (grande demais ou inválida); retirada(s) do spool.',
+            count($messages)
+        ));
+
+        TelemetryLog::step('drain.dead', [
+            'count' => count($messages),
+            'dead_key' => $spool->deadKey(),
+            'hint' => 'SenderFault ou mensagem que nao cabe/nao codifica — reenviar nao resolveria',
+        ], 'warning');
+
+        try {
+            $max = (int) config('sqs-telemetry.spool.dead_max_length', 1000);
+
+            if ($max <= 0) {
+                return;
+            }
+
+            $payloads = [];
+
+            foreach ($messages as $message) {
+                $encoded = RedisSpoolTransport::encode($message);
+
+                if ($encoded !== null) {
+                    $payloads[] = $encoded;
+                }
+            }
+
+            if ($payloads !== []) {
+                $connection->rpush($spool->deadKey(), ...$payloads);
+                $connection->ltrim($spool->deadKey(), -$max, -1);
+            }
+        } catch (Throwable $e) {
+            // Parking is a courtesy; the messages were undeliverable anyway.
         }
     }
 }

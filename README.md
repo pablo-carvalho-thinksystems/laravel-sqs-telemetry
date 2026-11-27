@@ -33,7 +33,9 @@ Somente **depois** que o Servidor Web envia a resposta de volta ao navegador do 
 2. Agrupar em lotes (uma vez que a API da AWS SQS possui um limite de 10 mensagens por lote).
 3. Executar o envio (I/O de rede) em background, de modo **totalmente não bloqueante** para a experiência do usuário.
 
-Para aplicações executadas via **Laravel Octane**, este SDK é totalmente seguro: O buffer é forçosamente limpo sempre que as mensagens são enviadas, prevenindo *memory leaks* (vazamento de memória) entre as requisições.
+Para aplicações executadas via **Laravel Octane**, o buffer é limpo sempre que as mensagens são enviadas, prevenindo *memory leaks* (vazamento de memória) entre as requisições.
+
+Em **workers de fila** (`queue:work`, Horizon) o processo vive por horas e o `terminating()` só dispara quando ele morre. Por isso o buffer também é enviado **ao fim de cada job** (`SQS_TELEMETRY_FLUSH_AFTER_JOB`, ligado por padrão): exceções e logs de um job chegam à fila quando acontecem, e cada job tem seu próprio `request_id`.
 
 ## Instalação
 
@@ -81,6 +83,48 @@ mantêm a thread ocupada até o script acabar (FPM, FrankenPHP em modo clássico
 esse custo é de **thread**, não só de latência percebida — a resposta já saiu,
 mas o worker continua preso. Três mecanismos existem para controlar isso.
 
+### Timeouts do SQS
+
+O envio acontece com o worker PHP ainda preso à request. Os padrões do SDK da
+AWS são **sem timeout** e três tentativas: com a rede até a AWS pendurada, todo
+worker ficaria parado no flush e a telemetria derrubaria o site. O pacote
+configura limites curtos — perder um lote é a falha barata.
+
+```env
+SQS_TELEMETRY_CONNECT_TIMEOUT=1   # segundos para conectar
+SQS_TELEMETRY_TIMEOUT=3           # segundos para a chamada inteira
+SQS_TELEMETRY_RETRIES=1
+```
+
+Com esses padrões, um endpoint que não responde custa ~2s por flush no pior
+caso. Onde nem isso é aceitável, use o transporte `redis` (abaixo).
+
+### Transporte Redis + drain
+
+Com `SQS_TELEMETRY_TRANSPORT=redis` a request só faz um `RPUSH` local (bem
+abaixo de 1 ms) e o envio ao SQS sai dela por completo:
+
+```bash
+php artisan sqs-telemetry:drain            # via cron, a cada minuto
+php artisan sqs-telemetry:drain --daemon   # ou como processo supervisionado
+```
+
+O que o drain garante:
+
+- **Não roda sem fila configurada.** Se `SQS_TELEMETRY_QUEUE_URL` estiver vazia
+  ou a telemetria desligada naquele host, ele aborta com erro e deixa o spool
+  intacto — em vez de esvaziá-lo sem entregar nada.
+- **Falha transitória volta para o spool** (rede, throttling), na ordem, e só o
+  que não chegou: o que o SQS aceitou não é reenviado.
+- **Mensagem que o SQS nunca vai aceitar não trava a fila.** Ela vai para a
+  lista `<spool>:dead` (limitada por `SQS_TELEMETRY_SPOOL_DEAD_MAX_LENGTH`,
+  padrão 1000) e o drain segue. Inspecione com `LRANGE sqs-telemetry:spool:dead 0 -1`.
+- **Para entre lotes** ao receber SIGTERM/SIGINT (com `ext-pcntl`), terminando
+  o lote em mãos antes de sair.
+
+O `LPOP` e o envio não são atômicos: um `kill -9` entre os dois perde o lote em
+mãos (até 10 mensagens).
+
 ### Sampling
 
 A fração de requests que registram telemetria. O sorteio acontece **uma vez por
@@ -112,8 +156,19 @@ SQS_TELEMETRY_MAX_MESSAGE_BYTES=240000
 Quando a timeline é cortada, um evento `timeline_truncated` entra no lugar com a
 contagem do que foi descartado — uma timeline truncada que não avisa se lê como
 uma timeline completa. Se ainda assim a mensagem não couber, os campos mais
-pesados (`timeline`, `payload`, `headers`, `stack_trace`) são descartados em
-ordem e a mensagem sai com `truncated_fields` preenchido.
+pesados (`timeline`, `payload`, `headers`, `ai_resolution_report`, `context`,
+`stack_trace`) são descartados em ordem; se nem assim couber, strings longas
+(a `message` de um log gigante, por exemplo) são cortadas. A mensagem sai com
+`truncated_fields` listando o que foi mexido.
+
+### Volume de logs
+
+Cada linha de log registrada vira **uma mensagem SQS**. Em aplicações que logam
+muito, suba o nível mínimo:
+
+```env
+SQS_TELEMETRY_MIN_LOG_LEVEL=warning   # padrão: debug (tudo)
+```
 
 ### Backtrace por query
 
@@ -286,7 +341,7 @@ Toda mensagem, de qualquer tipo, carrega este envelope:
 | `sampling_rate` | Probabilidade com que esta mensagem foi selecionada. **Use como peso.** |
 | `type` | `request`, `exception`, `command` ou `log`. |
 | `project` | Identificador da aplicação. |
-| `timestamp` | ISO 8601, gerado na aplicação. |
+| `timestamp` | ISO 8601, gerado na aplicação. Os eventos dentro de `timeline` trazem microssegundos (`2026-01-01T12:00:00.123456-03:00`). |
 
 Mais o que o `ContextResolver` do host acrescentar (tenant, ambiente, release).
 
@@ -311,7 +366,7 @@ a amostra são estatisticamente honestos sem ponderação; contagens não são.
 ### Request (Middleware ou fallback de shutdown)
 - `url`, `method`, `ip`, `user_agent`
 - `status_code`, `execution_time` (em ms)
-- `timestamp`, `headers`, `payload` (senhas e tokens são substituídos por `********`)
+- `timestamp`, `headers`, `payload` (veja [Redação de dados sensíveis](#redação-de-dados-sensíveis))
 - `timeline` — eventos detalhados do ciclo de vida da request
 - `capture_source` — `middleware` ou `shutdown`
 
@@ -320,7 +375,7 @@ a amostra são estatisticamente honestos sem ponderação; contagens não são.
 - `url` (se via HTTP), `method`
 - `timestamp`, `headers`, `payload`
 - `stack_trace` (limitado a 10 linhas)
-- `handled` — `true` se a exception foi tratada em um catch
+- `handled` — `true` se a aplicação capturou a exception (um `catch` que chama `report($e)` ou loga com `['exception' => $e]`); `false` se ninguém capturou e foi o framework que reportou (pipeline de rotas, kernel, worker de fila)
 - `log_level` — nível do log (error, warning, etc.)
 - `ai_resolution_report` (se o módulo de IA estiver ativado)
 
@@ -329,19 +384,62 @@ a amostra são estatisticamente honestos sem ponderação; contagens não são.
 - `execution_time` (em ms)
 - `timestamp`, `timeline`
 
+Comandos aninham (`migrate:fresh --seed` roda outros três; um controller pode
+chamar `Artisan::call()`). Cada um gera sua entrada; a de um comando interno
+traz só os eventos do trecho em que ele rodou. Só o comando mais externo de uma
+execução de console reinicia a timeline e dispara o envio — um comando chamado
+de dentro de uma request ou de um job não interrompe quem o chamou.
+
 ### Timeline (automático)
 
 Cada request/command captura um timeline detalhado com:
 
 | Evento | Descrição |
 |--------|-----------|
-| `db_query` | Queries SQL com tempo de execução, connection, database e **bindings** (com sanitização automática de dados sensíveis) |
+| `db_query` | Queries SQL com tempo de execução, connection, database e **bindings** (credenciais mascaradas — veja [Bindings de query](#bindings-de-query)) |
 | `http_request` | Chamadas HTTP externas (Laravel 7+) |
 | `cache_hit` / `cache_miss` / `cache_write` / `cache_forget` | Operações de cache |
 | `exception` | Exceptions capturadas durante a execução |
 | `command_start` / `command_finished` | Início e fim de comandos Artisan |
 
-#### Sanitização de Bindings
+## Redação de dados sensíveis
+
+Uma lista só (`redact.keys`) vale para os caminhos de captura: payload, headers, query
+string das URLs, contexto de log e chaves de cache (os bindings de query têm
+regras próprias, por coluna — veja abaixo). O
+casamento é por **substring** no nome em minúsculas (com `-` lido como `_`), em
+**qualquer profundidade**: `token` cobre `_token`, `access_token`,
+`X-CSRF-Token` e `user[remember_token]`.
+
+Lista padrão: `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`,
+`authorization`, `cookie`, `session`, `signature`, `credential`, `private_key`,
+`php_auth_pw`, `card_number`, `cardnumber`, `cvv`, `cvc`, `cpf`, `cnpj`.
+
+```env
+SQS_TELEMETRY_REDACT_KEYS=rg_numero,pix_chave   # acrescenta à lista padrão
+```
+
+| Onde | O que acontece |
+|---|---|
+| `payload` | o valor vira `********` (a chave fica, para a presença continuar visível) |
+| `headers` | o header é removido |
+| `url` (request, exception, log, `http_request` da timeline) | `?token=abc` vira `?token=[REDACTED]`; `user:senha@host` vira `[REDACTED]@host` |
+| contexto de log | o valor vira `[REDACTED]`; objetos viram o nome da classe |
+| chaves de cache | chaves com nome sensível, ou com cara de ID de sessão (40 alfanuméricos), viram `[REDACTED]` |
+| mensagem de `QueryException` | sai o erro do driver + o SQL com `?`, sem os valores interpolados |
+
+O que **não** é coberto: segredo no *path* da URL (`/reset-password/{token}`),
+segredo escrito literalmente no texto de um log ou de uma exception, e valores
+literais dentro do SQL (`where token = 'abc'` sem binding).
+
+IP e user agent são dados pessoais; dá para deixá-los fora da fila:
+
+```env
+SQS_TELEMETRY_CAPTURE_IP=false
+SQS_TELEMETRY_CAPTURE_USER_AGENT=false
+```
+
+### Bindings de query
 
 Os parâmetros vão junto com cada query para que o consumidor consiga
 reexecutá-la (EXPLAIN, reescritas). **Só credenciais** são trocadas por
@@ -372,7 +470,12 @@ colunas, copie o bloco `redact` da config do pacote.
 > reexecutar no consumidor. Se faltar alguma coluna sensível, acrescente-a em
 > `redact.columns` ou `redact.table_columns`.
 
-Exemplo de evento `db_query` no timeline:
+Para não enviar parâmetro nenhum:
+
+```env
+SQS_TELEMETRY_TIMELINE_DB_BINDINGS=false
+```
+
 ```json
 {
     "type": "db_query",
@@ -391,7 +494,22 @@ Exemplo de evento `db_query` no timeline:
 A aplicação integra a API da OpenAI para gerar resoluções detalhadas (Code Scan e context injection).
 Se você habilitar, a varredura buscará a linha exata no seu código local (`app/`, etc.) de onde o stacktrace alertou o erro, obtendo linhas de antes e de depois, enviando as para a IA e gerando orientações em Markdown para facilitar a resolução dentro do seu Client / Relatórios.
 
-**Aviso:** Processar via IA adicionará um tempo extra (~1-5 segundos) para a exceção ser consolidada e enviada via SQS.
+**O que sai da sua infraestrutura:** a mensagem da exception, caminhos de
+arquivo e ~30 linhas do seu código-fonte ao redor da linha do erro são enviados
+a um terceiro (OpenAI por padrão). Avalie antes de ligar.
+
+A chamada é feita **quando o buffer drena, depois de a resposta sair** — o
+usuário não espera por ela; o worker PHP sim, por até `SQS_TELEMETRY_AI_TIMEOUT`
+segundos (padrão 10).
+
+Há um limite de **uma análise por exception distinta (classe + arquivo + linha)
+a cada `SQS_TELEMETRY_AI_THROTTLE_SECONDS`** (padrão 300), usando o cache da
+aplicação. Sem ele, uma queda de banco — a mesma exception em toda request —
+vira uma chamada paga por request. As demais ocorrências chegam com
+`ai_resolution_report` nulo.
+
+O relatório é Markdown gerado a partir de texto que um atacante pode
+influenciar (a mensagem da exception). Sanitize ao renderizar no consumidor.
 
 ## Configurações do Timeline
 
@@ -400,7 +518,7 @@ Todas as opções de timeline podem ser configuradas no arquivo `config/sqs-tele
 ```php
 'timeline' => [
     'db'                 => env('SQS_TELEMETRY_TIMELINE_DB', true),
-    'db_bindings'        => true, // sempre ativo, com sanitização automática
+    'db_bindings'        => env('SQS_TELEMETRY_TIMELINE_DB_BINDINGS', true), // parâmetros das queries, com credenciais mascaradas
     'db_source_location' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE', false), // caro: backtrace por query
     'http'               => env('SQS_TELEMETRY_TIMELINE_HTTP', true),
     'cache'              => env('SQS_TELEMETRY_TIMELINE_CACHE', true),

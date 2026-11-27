@@ -15,6 +15,7 @@ use Pablocarvalho\SqsTelemetry\Console\DrainSpoolCommand;
 use Pablocarvalho\SqsTelemetry\Contracts\Transport;
 use Pablocarvalho\SqsTelemetry\Handlers\SqsExceptionHandler;
 use Pablocarvalho\SqsTelemetry\Listeners\SqsCommandListener;
+use Pablocarvalho\SqsTelemetry\Services\ExceptionOrigin;
 use Pablocarvalho\SqsTelemetry\Services\QueryBindingSanitizer;
 use Pablocarvalho\SqsTelemetry\Services\RedisSpoolTransport;
 use Pablocarvalho\SqsTelemetry\Services\ReportedExceptions;
@@ -135,6 +136,9 @@ class SqsTelemetryServiceProvider extends ServiceProvider
         // Register Command Listeners
         $this->registerCommandListeners();
 
+        // Per-job flush on queue workers
+        $this->registerQueueListeners();
+
         // The Magic Happens Here:
         // By hooking into the terminating event, we ensure that the buffer flush
         // only happens AFTER the HTTP response has already been sent to the user's browser.
@@ -232,6 +236,11 @@ class SqsTelemetryServiceProvider extends ServiceProvider
                 return false;
             }
 
+            // Same story for the request id: terminating() already dropped
+            // it, and the entry recorded here belongs with the exception and
+            // logs that went out under it.
+            $this->app->make(RequestIdentity::class)->resume();
+
             $buffer->addRequest(
                 $snapshot->capture((string) config('sqs-telemetry.project', 'laravel-app'))
             );
@@ -320,6 +329,7 @@ class SqsTelemetryServiceProvider extends ServiceProvider
     {
         $timelineContext = $this->app->make(TimelineContext::class);
         $sampler = $this->app->make(Sampler::class);
+        $sanitizer = $this->app->make(RequestSanitizer::class);
 
         // Database Queries
         if (config('sqs-telemetry.timeline.db', true)) {
@@ -338,7 +348,7 @@ class SqsTelemetryServiceProvider extends ServiceProvider
                 ];
 
                 if (config('sqs-telemetry.timeline.db_bindings', true)) {
-                    $metadata['bindings'] = $this->sanitizeBindings($event->sql, $event->bindings);
+                    $metadata['bindings'] = $this->sanitizeBindings((string) $event->sql, (array) $event->bindings);
                 }
 
                 if (config('sqs-telemetry.timeline.db_source_location', true)) {
@@ -360,12 +370,14 @@ class SqsTelemetryServiceProvider extends ServiceProvider
         // HTTP Client Requests
         if (config('sqs-telemetry.timeline.http', true)) {
             if (class_exists(ResponseReceived::class)) {
-                $this->app['events']->listen(ResponseReceived::class, function (ResponseReceived $event) use ($timelineContext, $sampler) {
+                $this->app['events']->listen(ResponseReceived::class, function (ResponseReceived $event) use ($timelineContext, $sampler, $sanitizer) {
                     if (! $sampler->shouldRecord()) {
                         return;
                     }
 
-                    $url = (string) $event->request->url();
+                    // Third-party APIs are fond of credentials in the query
+                    // string (`?key=`, `?access_token=`).
+                    $url = $sanitizer->url((string) $event->request->url());
                     $method = $event->request->method();
                     $status = $event->response->status();
                     
@@ -381,12 +393,12 @@ class SqsTelemetryServiceProvider extends ServiceProvider
             }
 
             if (class_exists(ConnectionFailed::class)) {
-                $this->app['events']->listen(ConnectionFailed::class, function (ConnectionFailed $event) use ($timelineContext, $sampler) {
+                $this->app['events']->listen(ConnectionFailed::class, function (ConnectionFailed $event) use ($timelineContext, $sampler, $sanitizer) {
                     if (! $sampler->shouldRecord()) {
                         return;
                     }
 
-                    $url = (string) $event->request->url();
+                    $url = $sanitizer->url((string) $event->request->url());
                     $method = $event->request->method();
                     
                     $timelineContext->addEvent('http_request_failed', "$method $url", 0.0, [
@@ -408,12 +420,12 @@ class SqsTelemetryServiceProvider extends ServiceProvider
             foreach ($cacheEvents as $eventClass => $descriptor) {
                 list($type, $label) = $descriptor;
 
-                $this->app['events']->listen($eventClass, function ($event) use ($timelineContext, $sampler, $type, $label) {
+                $this->app['events']->listen($eventClass, function ($event) use ($timelineContext, $sampler, $sanitizer, $type, $label) {
                     if (! $sampler->shouldRecord()) {
                         return;
                     }
 
-                    $timelineContext->addEvent($type, "{$label}: {$event->key}", 0.0);
+                    $timelineContext->addEvent($type, "{$label}: " . $sanitizer->cacheKey($event->key ?? ''), 0.0);
                 });
             }
         }
@@ -426,7 +438,7 @@ class SqsTelemetryServiceProvider extends ServiceProvider
             $buffer = $this->app->make(SqsBuffer::class);
             $reportedExceptions = $this->app->make(ReportedExceptions::class);
 
-            $this->app['events']->listen(MessageLogged::class, function (MessageLogged $event) use ($timelineContext, $buffer, $sampler, $reportedExceptions, $captureExceptions, $captureLogs) {
+            $this->app['events']->listen(MessageLogged::class, function (MessageLogged $event) use ($timelineContext, $buffer, $sampler, $sanitizer, $reportedExceptions, $captureExceptions, $captureLogs) {
                 // Skip internal SQS telemetry logs to avoid infinite loops
                 if (isset($event->context['__sqs_telemetry'])) {
                     return;
@@ -443,27 +455,30 @@ class SqsTelemetryServiceProvider extends ServiceProvider
                         // worth recording in full from here on.
                         $sampler->forceRecord();
 
-                        $timelineContext->addEvent('exception', get_class($exception) . ': ' . $exception->getMessage(), 0.0, [
-                            'class'   => get_class($exception),
-                            'message' => $exception->getMessage(),
-                            'file'    => $exception->getFile(),
-                            'line'    => $exception->getLine(),
-                            'handled' => true,
-                        ]);
-
                         try {
+                            $message = $sanitizer->exceptionMessage($exception);
+                            $handled = ExceptionOrigin::wasHandled();
+
+                            $timelineContext->addEvent('exception', get_class($exception) . ': ' . $message, 0.0, [
+                                'class'   => get_class($exception),
+                                'message' => $message,
+                                'file'    => $exception->getFile(),
+                                'line'    => $exception->getLine(),
+                                'handled' => $handled,
+                            ]);
+
                             $request = request();
 
                             $buffer->addException([
                                 'project'     => config('sqs-telemetry.project', 'laravel-app'),
                                 'class'       => get_class($exception),
-                                'message'     => $exception->getMessage(),
+                                'message'     => $message,
                                 'file'        => $exception->getFile(),
                                 'line'        => $exception->getLine(),
-                                'url'         => $request ? $request->fullUrl() : 'Console/Cli',
+                                'url'         => $request ? $sanitizer->url((string) $request->fullUrl()) : 'Console/Cli',
                                 'method'      => $request ? $request->method() : null,
                                 'timestamp'   => now()->toIso8601String(),
-                                'handled'     => true,
+                                'handled'     => $handled,
                                 'log_level'   => $event->level,
                                 'stack_trace' => implode("\n", array_slice(explode("\n", $exception->getTraceAsString()), 0, 10)),
                             ]);
@@ -476,23 +491,25 @@ class SqsTelemetryServiceProvider extends ServiceProvider
                 }
 
                 // Handle general logs (non-exception)
-                if ($captureLogs && !$hasException && $sampler->shouldRecord()) {
-                    // Add to timeline
-                    $timelineContext->addEvent('log', "[{$event->level}] {$event->message}", 0.0, [
-                        'level'   => $event->level,
-                        'context' => $this->sanitizeLogContext($event->context),
-                    ]);
-
-                    // Send as standalone log entry
+                if ($captureLogs && !$hasException && $this->meetsMinimumLogLevel($event->level) && $sampler->shouldRecord()) {
                     try {
+                        $context = $sanitizer->context((array) $event->context);
+
+                        // Add to timeline
+                        $timelineContext->addEvent('log', "[{$event->level}] {$event->message}", 0.0, [
+                            'level'   => $event->level,
+                            'context' => $context,
+                        ]);
+
+                        // Send as standalone log entry
                         $request = request();
 
                         $buffer->addLog([
                             'project'   => config('sqs-telemetry.project', 'laravel-app'),
                             'level'     => $event->level,
                             'message'   => $event->message,
-                            'context'   => $this->sanitizeLogContext($event->context),
-                            'url'       => $request ? $request->fullUrl() : 'Console/Cli',
+                            'context'   => $context,
+                            'url'       => $request ? $sanitizer->url((string) $request->fullUrl()) : 'Console/Cli',
                             'method'    => $request ? $request->method() : null,
                             'timestamp' => now()->toIso8601String(),
                         ]);
@@ -517,39 +534,98 @@ class SqsTelemetryServiceProvider extends ServiceProvider
     }
 
     /**
-     * Sanitize log context by removing non-serializable values and redacting sensitive keys.
+     * Whether a log line is severe enough to be shipped.
      *
-     * @param array $context
-     * @return array
+     * Every recorded line becomes its own SQS message, so on a chatty
+     * application `debug` and `info` are most of the bill.
+     *
+     * @param mixed $level
+     * @return bool
      */
-    protected function sanitizeLogContext(array $context): array
+    protected function meetsMinimumLogLevel($level): bool
     {
-        $sensitiveKeys = ['password', 'secret', 'token', 'api_key', 'cpf', 'cnpj', 'authorization'];
-        $sanitized = [];
+        static $order = [
+            'debug' => 0, 'info' => 1, 'notice' => 2, 'warning' => 3,
+            'error' => 4, 'critical' => 5, 'alert' => 6, 'emergency' => 7,
+        ];
 
-        foreach ($context as $key => $value) {
-            // Skip internal markers and exception objects
-            if ($key === '__sqs_telemetry' || $key === 'exception') {
-                continue;
-            }
+        $minimum = strtolower((string) config('sqs-telemetry.limits.min_log_level', 'debug'));
+        $level = strtolower((string) $level);
 
-            // Redact sensitive keys
-            if (preg_match('/password|secret|token|api_key|cpf|cnpj|authorization/i', (string) $key)) {
-                $sanitized[$key] = '[REDACTED]';
-                continue;
-            }
-
-            // Handle non-serializable values
-            if (is_object($value)) {
-                $sanitized[$key] = get_class($value);
-            } elseif (is_array($value)) {
-                $sanitized[$key] = $this->sanitizeLogContext($value);
-            } else {
-                $sanitized[$key] = $value;
-            }
+        if (! isset($order[$minimum], $order[$level])) {
+            return true;
         }
 
-        return $sanitized;
+        return $order[$level] >= $order[$minimum];
+    }
+
+    /**
+     * Ship what a queued job produced when the job ends.
+     *
+     * A worker is one long process, and `terminating()` fires once, when it
+     * exits. Without a per-job boundary everything a worker records sits in
+     * memory until then: exceptions pile up unshipped for hours, the per-flush
+     * log cap is reached once and silences logs for the rest of the worker's
+     * life, and a SIGKILL takes all of it.
+     *
+     * @return void
+     */
+    protected function registerQueueListeners(): void
+    {
+        if (! config('sqs-telemetry.flush_after_job', true)) {
+            return;
+        }
+
+        $events = $this->app['events'];
+
+        // Start each job clean: whatever the previous one left behind (its
+        // exception is reported after its own events fire) goes out first,
+        // and the job gets its own timeline and request_id.
+        $events->listen('Illuminate\Queue\Events\JobProcessing', function ($event): void {
+            if ($this->ownsJobLifecycle($event)) {
+                $this->flushBuffers();
+            }
+        });
+
+        foreach (['Illuminate\Queue\Events\JobProcessed', 'Illuminate\Queue\Events\JobFailed'] as $eventClass) {
+            $events->listen($eventClass, function ($event): void {
+                if ($this->ownsJobLifecycle($event)) {
+                    $this->flushBuffers();
+                }
+            });
+        }
+
+        // Fires between jobs, including while idle: catches the exception a
+        // failed job reported after its last event, without waiting for the
+        // next job to arrive.
+        $events->listen('Illuminate\Queue\Events\Looping', function (): void {
+            try {
+                if ($this->app->runningInConsole() && ! $this->app->make(SqsBuffer::class)->isEmpty()) {
+                    $this->flushBuffers();
+                }
+            } catch (Throwable $e) {
+                // Never a reason to stop the worker.
+            }
+        });
+    }
+
+    /**
+     * Whether a job event marks a lifecycle this package may flush on.
+     *
+     * A `sync` job runs inside whatever dispatched it — a web request, a
+     * command — and that owner flushes. Flushing here would ship in the
+     * middle of the request and wipe its timeline.
+     *
+     * @param mixed $event
+     * @return bool
+     */
+    protected function ownsJobLifecycle($event): bool
+    {
+        try {
+            return $this->app->runningInConsole() && ($event->connectionName ?? null) !== 'sync';
+        } catch (Throwable $e) {
+            return false;
+        }
     }
 
     /**
@@ -567,6 +643,10 @@ class SqsTelemetryServiceProvider extends ServiceProvider
         $skipPatterns = [
             $vendorPath,
             DIRECTORY_SEPARATOR . 'vendor' . DIRECTORY_SEPARATOR,
+            // This package itself. Installed through a path repository it is
+            // a symlink, PHP reports the real path, and that path is not
+            // under vendor/ — every query would be attributed to this file.
+            __DIR__ . DIRECTORY_SEPARATOR,
         ];
 
         $frames = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 50);
@@ -626,7 +706,8 @@ class SqsTelemetryServiceProvider extends ServiceProvider
 
         $listener = new SqsCommandListener(
             $this->app->make(SqsBuffer::class),
-            $this->app->make(TimelineContext::class)
+            $this->app->make(TimelineContext::class),
+            $this->app->make(Sampler::class)
         );
 
         $this->app['events']->listen(CommandStarting::class, [$listener, 'handleStarting']);

@@ -35,6 +35,13 @@ class Sampler
     protected $lastDecision;
 
     /**
+     * Whether that remembered decision had been forced.
+     *
+     * @var bool
+     */
+    protected $lastForced = false;
+
+    /**
      * Whether this request should record telemetry.
      *
      * The draw happens once and is then reused, so every listener in a request
@@ -93,7 +100,13 @@ class Sampler
         }
 
         if ($this->lastDecision !== null) {
-            return $this->lastDecision;
+            // Adopt it, forced flag included, so the entry recorded at
+            // shutdown carries the weight the request was really captured
+            // with — a request promoted by an exception is 1.0, not the rate.
+            $this->decision = $this->lastDecision;
+            $this->forced = $this->lastForced;
+
+            return $this->decision;
         }
 
         return $this->shouldRecord();
@@ -184,6 +197,7 @@ class Sampler
     {
         if ($this->decision !== null) {
             $this->lastDecision = $this->decision;
+            $this->lastForced = $this->forced;
         }
 
         $this->decision = null;

@@ -16,11 +16,18 @@ class SqsBuffer
     protected $messages = [];
 
     /**
+     * Deferred work per buffered message, keyed like `$messages`.
+     *
+     * @var array<int, callable>
+     */
+    protected $enrichers = [];
+
+    /**
      * Where flushed batches go: straight to SQS, or to a local spool.
      *
      * @var Transport
      */
-    protected $sqsClientService;
+    protected $transport;
 
     /**
      * @var int
@@ -52,9 +59,9 @@ class SqsBuffer
      */
     protected $requestRecorded = false;
 
-    public function __construct(Transport $sqsClientService)
+    public function __construct(Transport $transport)
     {
-        $this->sqsClientService = $sqsClientService;
+        $this->transport = $transport;
         $this->batchSize = (int) config('sqs-telemetry.batch_size', 10);
 
         // AWS SQS hard limit is 10 messages per batch
@@ -115,12 +122,32 @@ class SqsBuffer
     /**
      * Adds an exception telemetry entry to the buffer.
      *
+     * `$enrich` is for anything expensive that the entry can do without until
+     * it ships (the AI report). It runs at flush — after the response has
+     * gone out — and the array it returns is merged into the entry.
+     *
      * @param array $data
+     * @param callable|null $enrich
      * @return void
      */
-    public function addException(array $data): void
+    public function addException(array $data, ?callable $enrich = null): void
     {
         $this->messages[] = array_merge(['type' => 'exception'], $data);
+
+        if ($enrich !== null) {
+            end($this->messages);
+            $this->enrichers[key($this->messages)] = $enrich;
+        }
+    }
+
+    /**
+     * Whether a flush would have nothing to send.
+     *
+     * @return bool
+     */
+    public function isEmpty(): bool
+    {
+        return $this->messages === [] && $this->deferredRequest === null;
     }
 
     /**
@@ -176,12 +203,30 @@ class SqsBuffer
         // Copy and clear the buffer immediately.
         // Useful to ensure Octane doesn't retain data across requests.
         $messagesToSend = $this->messages;
+        $enrichers = $this->enrichers;
         $this->messages = [];
+        $this->enrichers = [];
         $this->logCount = 0;
+
+        foreach ($enrichers as $index => $enrich) {
+            if (! isset($messagesToSend[$index])) {
+                continue;
+            }
+
+            try {
+                $extra = $enrich();
+
+                if (is_array($extra)) {
+                    $messagesToSend[$index] = array_merge($messagesToSend[$index], $extra);
+                }
+            } catch (Throwable $e) {
+                // The entry ships without the extra.
+            }
+        }
 
         TelemetryLog::step('buffer.flush', [
             'count' => count($messagesToSend),
-            'transport' => get_class($this->sqsClientService),
+            'transport' => get_class($this->transport),
         ]);
 
         $context = array_merge($this->resolveContext(), $this->identity());
@@ -200,7 +245,7 @@ class SqsBuffer
         $batches = array_chunk($messagesToSend, $this->batchSize);
 
         foreach ($batches as $batch) {
-            $this->sqsClientService->sendBatch($batch);
+            $this->transport->sendBatch($batch);
         }
     }
 

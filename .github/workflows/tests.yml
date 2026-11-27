@@ -35,6 +35,11 @@ jobs:
 
       - name: Install dependencies
         run: |
+          # Laravel 10 and 11 are past end of life and every release of them
+          # carries a security advisory, so Composer refuses to install them.
+          # The package still supports those versions and this is a throwaway
+          # test install, so the block is lifted here — and only here.
+          composer config policy.advisories.block false
           composer require "illuminate/support:${{ matrix.laravel }}" "orchestra/testbench:${{ matrix.testbench }}" --no-interaction --no-update
           composer update --prefer-dist --no-interaction --no-progress
 

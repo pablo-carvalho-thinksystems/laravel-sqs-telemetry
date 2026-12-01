@@ -39,6 +39,18 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Release
+    |--------------------------------------------------------------------------
+    |
+    | Version of the code that is running (git sha, tag, image tag). Travels
+    | with every message as `release`, so the consumer can tell which deploy
+    | introduced an error or a slowdown. Omitted when empty.
+    |
+    */
+    'release' => env('SQS_TELEMETRY_RELEASE', env('APP_RELEASE')),
+
+    /*
+    |--------------------------------------------------------------------------
     | AWS Credentials & Region
     |--------------------------------------------------------------------------
     |
@@ -226,6 +238,10 @@ return [
         // there is no use (or no legal basis) for keeping them.
         'ip' => env('SQS_TELEMETRY_CAPTURE_IP', true),
         'user_agent' => env('SQS_TELEMETRY_CAPTURE_USER_AGENT', true),
+        // Id of the authenticated user (default guard), sent as `user_id` so
+        // the consumer can count how many users an error reached. Only the id
+        // ever leaves the application — never the name or the e-mail.
+        'user' => env('SQS_TELEMETRY_CAPTURE_USER', true),
     ],
 
     /*
@@ -301,6 +317,9 @@ return [
         'commands'    => env('SQS_TELEMETRY_TIMELINE_COMMANDS', true),
         'exceptions'  => env('SQS_TELEMETRY_TIMELINE_EXCEPTIONS', true),
         'logs'        => env('SQS_TELEMETRY_TIMELINE_LOGS', true),
+        // Queued jobs: a `job_queued` timeline event where a job is dispatched,
+        // and one `job` message per job a worker runs.
+        'jobs'        => env('SQS_TELEMETRY_TIMELINE_JOBS', true),
     ],
 
     /*

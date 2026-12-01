@@ -76,7 +76,11 @@ class LifecycleTest extends TestCase
     {
         $provider = new SqsTelemetryServiceProvider($this->app);
         $method = new ReflectionMethod($provider, $name);
-        $method->setAccessible(true);
+
+        // Needed before PHP 8.1; deprecated (and logged) from PHP 8.5 on.
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
 
         return function () use ($provider, $method) {
             return $method->invoke($provider);

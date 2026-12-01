@@ -15,6 +15,7 @@ use Pablocarvalho\SqsTelemetry\Console\DrainSpoolCommand;
 use Pablocarvalho\SqsTelemetry\Contracts\Transport;
 use Pablocarvalho\SqsTelemetry\Handlers\SqsExceptionHandler;
 use Pablocarvalho\SqsTelemetry\Listeners\SqsCommandListener;
+use Pablocarvalho\SqsTelemetry\Listeners\SqsJobListener;
 use Pablocarvalho\SqsTelemetry\Services\ExceptionOrigin;
 use Pablocarvalho\SqsTelemetry\Services\QueryBindingSanitizer;
 use Pablocarvalho\SqsTelemetry\Services\RedisSpoolTransport;
@@ -387,7 +388,10 @@ class SqsTelemetryServiceProvider extends ServiceProvider
                     }
 
                     $timelineContext->addEvent('http_request', "$method $url", $durationMs, [
-                        'status' => $status
+                        'status' => $status,
+                        'method' => $method,
+                        'url'    => $url,
+                        'host'   => (string) parse_url($url, PHP_URL_HOST),
                     ]);
                 });
             }
@@ -402,7 +406,10 @@ class SqsTelemetryServiceProvider extends ServiceProvider
                     $method = $event->request->method();
                     
                     $timelineContext->addEvent('http_request_failed', "$method $url", 0.0, [
-                        'error' => 'Connection Failed'
+                        'error'  => 'Connection Failed',
+                        'method' => $method,
+                        'url'    => $url,
+                        'host'   => (string) parse_url($url, PHP_URL_HOST),
                     ]);
                 });
             }
@@ -425,9 +432,39 @@ class SqsTelemetryServiceProvider extends ServiceProvider
                         return;
                     }
 
-                    $timelineContext->addEvent($type, "{$label}: " . $sanitizer->cacheKey($event->key ?? ''), 0.0);
+                    $key = $sanitizer->cacheKey($event->key ?? '');
+
+                    $timelineContext->addEvent($type, "{$label}: " . $key, 0.0, [
+                        'key' => $key,
+                    ]);
                 });
             }
+        }
+
+        // Jobs dispatched to a queue, where they are dispatched
+        if (config('sqs-telemetry.timeline.jobs', true) && class_exists('Illuminate\Queue\Events\JobQueued')) {
+            $this->app['events']->listen('Illuminate\Queue\Events\JobQueued', function ($event) use ($timelineContext, $sampler) {
+                try {
+                    if (! $sampler->shouldRecord()) {
+                        return;
+                    }
+
+                    $name = SqsJobListener::jobName($event->job ?? null);
+                    $context = [
+                        'job'        => $name,
+                        'connection' => isset($event->connectionName) ? (string) $event->connectionName : null,
+                    ];
+
+                    // `queue` is on the event from Laravel 10.x on.
+                    if (isset($event->queue)) {
+                        $context['queue'] = (string) $event->queue;
+                    }
+
+                    $timelineContext->addEvent('job_queued', "Job queued: {$name}", 0.0, $context);
+                } catch (Throwable $e) {
+                    // Dispatching must never fail because of telemetry.
+                }
+            });
         }
 
         // Logs & Exceptions (captured from MessageLogged event)
@@ -572,7 +609,10 @@ class SqsTelemetryServiceProvider extends ServiceProvider
      */
     protected function registerQueueListeners(): void
     {
-        if (! config('sqs-telemetry.flush_after_job', true)) {
+        $flushAfterJob = (bool) config('sqs-telemetry.flush_after_job', true);
+        $jobs = $this->jobListener();
+
+        if (! $flushAfterJob && $jobs === null) {
             return;
         }
 
@@ -581,15 +621,57 @@ class SqsTelemetryServiceProvider extends ServiceProvider
         // Start each job clean: whatever the previous one left behind (its
         // exception is reported after its own events fire) goes out first,
         // and the job gets its own timeline and request_id.
-        $events->listen('Illuminate\Queue\Events\JobProcessing', function ($event): void {
-            if ($this->ownsJobLifecycle($event)) {
+        $events->listen('Illuminate\Queue\Events\JobProcessing', function ($event) use ($flushAfterJob, $jobs): void {
+            if (! $this->ownsJobLifecycle($event)) {
+                return;
+            }
+
+            if ($jobs !== null) {
+                // A job left open by the previous one ships in this flush.
+                $jobs->closeOpenFrame();
+            }
+
+            if ($flushAfterJob) {
                 $this->flushBuffers();
+            }
+
+            if ($jobs !== null) {
+                $jobs->starting($event);
             }
         });
 
-        foreach (['Illuminate\Queue\Events\JobProcessed', 'Illuminate\Queue\Events\JobFailed'] as $eventClass) {
-            $events->listen($eventClass, function ($event): void {
+        if ($jobs !== null) {
+            $events->listen('Illuminate\Queue\Events\JobExceptionOccurred', function ($event) use ($jobs): void {
                 if ($this->ownsJobLifecycle($event)) {
+                    $jobs->exceptionOccurred($event);
+                }
+            });
+        }
+
+        $ends = [
+            'Illuminate\Queue\Events\JobProcessed' => 'processed',
+            'Illuminate\Queue\Events\JobFailed' => 'failed',
+        ];
+
+        // Laravel 10.x+: a job that threw and goes back to the queue. Older
+        // versions say nothing, and the next job or loop closes the frame.
+        if (class_exists('Illuminate\Queue\Events\JobReleasedAfterException')) {
+            $ends['Illuminate\Queue\Events\JobReleasedAfterException'] = 'released';
+        }
+
+        foreach ($ends as $eventClass => $status) {
+            $events->listen($eventClass, function ($event) use ($flushAfterJob, $jobs, $status): void {
+                if (! $this->ownsJobLifecycle($event)) {
+                    return;
+                }
+
+                // The job message goes into the buffer before it ships, so it
+                // leaves in the same flush as everything the job produced.
+                if ($jobs !== null) {
+                    $jobs->finished($event, $this->jobStatus($event, $status));
+                }
+
+                if ($flushAfterJob) {
                     $this->flushBuffers();
                 }
             });
@@ -598,15 +680,60 @@ class SqsTelemetryServiceProvider extends ServiceProvider
         // Fires between jobs, including while idle: catches the exception a
         // failed job reported after its last event, without waiting for the
         // next job to arrive.
-        $events->listen('Illuminate\Queue\Events\Looping', function (): void {
+        $events->listen('Illuminate\Queue\Events\Looping', function () use ($flushAfterJob, $jobs): void {
             try {
-                if ($this->app->runningInConsole() && ! $this->app->make(SqsBuffer::class)->isEmpty()) {
+                if ($jobs !== null) {
+                    $jobs->closeOpenFrame();
+                }
+
+                if ($flushAfterJob && $this->app->runningInConsole() && ! $this->app->make(SqsBuffer::class)->isEmpty()) {
                     $this->flushBuffers();
                 }
             } catch (Throwable $e) {
                 // Never a reason to stop the worker.
             }
         });
+    }
+
+    /**
+     * The listener that turns each worker-run job into a `job` message, or
+     * null when job capture is off.
+     *
+     * @return SqsJobListener|null
+     */
+    protected function jobListener(): ?SqsJobListener
+    {
+        if (! config('sqs-telemetry.timeline.jobs', true)) {
+            return null;
+        }
+
+        return new SqsJobListener(
+            $this->app->make(SqsBuffer::class),
+            $this->app->make(TimelineContext::class)
+        );
+    }
+
+    /**
+     * A job that called `$this->release()` fires JobProcessed, not a release
+     * event: the job knows it was released.
+     *
+     * @param mixed $event
+     * @param string $status
+     * @return string
+     */
+    protected function jobStatus($event, string $status): string
+    {
+        if ($status !== 'processed') {
+            return $status;
+        }
+
+        try {
+            return isset($event->job) && method_exists($event->job, 'isReleased') && $event->job->isReleased() === true
+                ? 'released'
+                : 'processed';
+        } catch (Throwable $e) {
+            return 'processed';
+        }
     }
 
     /**

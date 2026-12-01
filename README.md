@@ -71,6 +71,10 @@ AWS_SECRET_ACCESS_KEY="your-secret"
 AWS_DEFAULT_REGION="us-east-1"
 SQS_TELEMETRY_BATCH_SIZE=10
 
+# Opcional: versão do código em execução (sha do git, tag da imagem).
+# Vai em toda mensagem como `release`. Sem ela, cai em APP_RELEASE.
+SQS_TELEMETRY_RELEASE="a1b2c3d"
+
 # AI Configs (Opcional - Requer OpenAI Key)
 SQS_TELEMETRY_AI_ENABLED=true
 SQS_TELEMETRY_AI_API_KEY="sk-..."
@@ -339,11 +343,15 @@ Toda mensagem, de qualquer tipo, carrega este envelope:
 | `message_id` | UUID único por mensagem. **Use para deduplicar.** |
 | `request_id` | UUID compartilhado por tudo que uma mesma request produziu. Use para correlacionar. |
 | `sampling_rate` | Probabilidade com que esta mensagem foi selecionada. **Use como peso.** |
-| `type` | `request`, `exception`, `command` ou `log`. |
+| `type` | `request`, `exception`, `command`, `log` ou `job`. |
+| `release` | Versão do código que gerou a mensagem (`SQS_TELEMETRY_RELEASE`, ou `APP_RELEASE`). Ausente quando não configurada. Use para saber qual deploy introduziu um erro ou uma lentidão. |
+| `user_id` | Id do usuário autenticado no guard padrão, no momento do envio. Ausente para visitante, em console e quando `SQS_TELEMETRY_CAPTURE_USER=false`. **Só o id**: nome e e-mail nunca saem da aplicação. Use para contar quantos usuários um erro atingiu. |
 | `project` | Identificador da aplicação. |
 | `timestamp` | ISO 8601, gerado na aplicação. Os eventos dentro de `timeline` trazem microssegundos (`2026-01-01T12:00:00.123456-03:00`). |
 
-Mais o que o `ContextResolver` do host acrescentar (tenant, ambiente, release).
+Mais o que o `ContextResolver` do host acrescentar (tenant, ambiente). Como
+qualquer campo do envelope, `release` e `user_id` vencem o resolver, e perdem
+para uma chave que a própria mensagem já traga.
 
 Duas armadilhas que esses campos existem para evitar:
 
@@ -369,6 +377,8 @@ a amostra são estatisticamente honestos sem ponderação; contagens não são.
 - `timestamp`, `headers`, `payload` (veja [Redação de dados sensíveis](#redação-de-dados-sensíveis))
 - `timeline` — eventos detalhados do ciclo de vida da request
 - `capture_source` — `middleware` ou `shutdown`
+- `route` — a rota como foi declarada, com barra inicial: `/users/{user}`, e não `/users/42`. Use para agrupar requests por endpoint. Ausente quando nenhuma rota casou e no fallback de shutdown.
+- `route_name` — o nome da rota, quando ela tem um
 
 ### Exceptions (Handler + MessageLogged)
 - `class`, `message`, `file`, `line`
@@ -390,17 +400,47 @@ traz só os eventos do trecho em que ele rodou. Só o comando mais externo de um
 execução de console reinicia a timeline e dispara o envio — um comando chamado
 de dentro de uma request ou de um job não interrompe quem o chamou.
 
+### Jobs (fila)
+
+Cada job executado por um worker (`queue:work`, Horizon) gera uma mensagem
+`type: job`. Jobs da conexão `sync` rodam dentro de quem os despachou e não
+geram mensagem própria: o que eles fazem entra na timeline do dono.
+
+- `job` — nome do job (a classe, ou o `displayName` de listeners e notificações enfileirados)
+- `queue`, `connection`
+- `status` — `processed`, `failed` ou `released` (devolvido à fila: pelo próprio job com `$this->release()`, ou depois de uma exception com tentativas restantes)
+- `attempts` — tentativa atual
+- `execution_time` (em ms), `timestamp`
+- `timeline` — o que o job fez, de `job_start` a `job_finished`
+- `exception_class`, `exception_message` — quando o job falhou ou foi devolvido depois de uma exception
+
+A mensagem do job sai no mesmo envio que tudo o que o job produziu (logs,
+exceptions), com o mesmo `request_id`. Uma mensagem por execução: um job
+devolvido à fila e executado de novo gera uma mensagem por tentativa.
+
+Em versões do Laravel sem o evento `JobReleasedAfterException` (antes da 10),
+um job que lançou exception e voltou à fila é registrado como `released` quando
+o worker pega o próximo job ou volta ao loop.
+
+Desligue com `SQS_TELEMETRY_TIMELINE_JOBS=false`.
+
 ### Timeline (automático)
 
-Cada request/command captura um timeline detalhado com:
+Cada request/command/job captura um timeline detalhado com:
 
 | Evento | Descrição |
 |--------|-----------|
 | `db_query` | Queries SQL com tempo de execução, connection, database e **bindings** (credenciais mascaradas — veja [Bindings de query](#bindings-de-query)) |
-| `http_request` | Chamadas HTTP externas (Laravel 7+) |
-| `cache_hit` / `cache_miss` / `cache_write` / `cache_forget` | Operações de cache |
+| `http_request` / `http_request_failed` | Chamadas HTTP externas (Laravel 7+). O `context` traz `method`, `url` (já redigida), `host` e `status` (ou `error`) |
+| `cache_hit` / `cache_miss` / `cache_write` / `cache_forget` | Operações de cache. O `context` traz a `key` |
+| `job_queued` | Job despachado para uma fila. O `context` traz `job`, `connection` e, a partir do Laravel 10, `queue` |
 | `exception` | Exceptions capturadas durante a execução |
 | `command_start` / `command_finished` | Início e fim de comandos Artisan |
+| `job_start` / `job_finished` | Início e fim de um job executado por um worker |
+
+A `description` de cada evento continua no mesmo formato de antes
+(`GET https://…`, `Cache hit: chave`), para consumidores que ainda a leem.
+Prefira o `context`.
 
 ## Redação de dados sensíveis
 
@@ -432,12 +472,18 @@ O que **não** é coberto: segredo no *path* da URL (`/reset-password/{token}`),
 segredo escrito literalmente no texto de um log ou de uma exception, e valores
 literais dentro do SQL (`where token = 'abc'` sem binding).
 
-IP e user agent são dados pessoais; dá para deixá-los fora da fila:
+IP, user agent e o id do usuário são dados pessoais; dá para deixá-los fora da
+fila:
 
 ```env
 SQS_TELEMETRY_CAPTURE_IP=false
 SQS_TELEMETRY_CAPTURE_USER_AGENT=false
+SQS_TELEMETRY_CAPTURE_USER=false
 ```
+
+Do usuário, o pacote só envia o id (`user_id`), nunca nome ou e-mail. É o
+mínimo para contar quantos usuários um erro atingiu; quem precisar do nome
+resolve o id do lado do consumidor, com o acesso que já tem.
 
 ### Bindings de query
 
@@ -525,6 +571,7 @@ Todas as opções de timeline podem ser configuradas no arquivo `config/sqs-tele
     'commands'           => env('SQS_TELEMETRY_TIMELINE_COMMANDS', true),
     'exceptions'         => env('SQS_TELEMETRY_TIMELINE_EXCEPTIONS', true),
     'logs'               => env('SQS_TELEMETRY_TIMELINE_LOGS', true),
+    'jobs'               => env('SQS_TELEMETRY_TIMELINE_JOBS', true), // job_queued + mensagem `job`
 ],
 ```
 

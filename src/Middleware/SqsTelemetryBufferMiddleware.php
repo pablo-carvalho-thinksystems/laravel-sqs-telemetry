@@ -81,6 +81,9 @@ class SqsTelemetryBufferMiddleware
             'capture_source' => 'middleware',
         ];
 
+        // Read after the pipeline ran, when the router has matched the route.
+        $base = $base + $this->route($request);
+
         if (config('sqs-telemetry.capture.defer_request_to_flush', false)) {
             $this->deferRequest($base, $startTime);
 
@@ -101,6 +104,35 @@ class SqsTelemetryBufferMiddleware
         ]);
 
         return $response;
+    }
+
+    /**
+     * The route that answered, as declared: `/users/{user}` rather than
+     * `/users/42`, so the consumer can group requests by endpoint.
+     *
+     * @param  \Illuminate\Http\Request  $request
+     * @return array<string, string>
+     */
+    protected function route(Request $request): array
+    {
+        try {
+            $route = $request->route();
+
+            if (! is_object($route) || ! method_exists($route, 'uri')) {
+                return [];
+            }
+
+            $fields = ['route' => '/' . ltrim((string) $route->uri(), '/')];
+            $name = method_exists($route, 'getName') ? $route->getName() : null;
+
+            if (is_string($name) && $name !== '') {
+                $fields['route_name'] = $name;
+            }
+
+            return $fields;
+        } catch (\Throwable $e) {
+            return [];
+        }
     }
 
     /**

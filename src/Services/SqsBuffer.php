@@ -162,6 +162,17 @@ class SqsBuffer
     }
 
     /**
+     * Adds a queued job telemetry entry to the buffer.
+     *
+     * @param array $data
+     * @return void
+     */
+    public function addJob(array $data): void
+    {
+        $this->messages[] = array_merge(['type' => 'job'], $data);
+    }
+
+    /**
      * Adds a log telemetry entry to the buffer.
      *
      * @param array $data
@@ -302,7 +313,49 @@ class SqsBuffer
             // Consumer will have to assume 1.0.
         }
 
+        $release = config('sqs-telemetry.release');
+
+        if (is_scalar($release) && (string) $release !== '') {
+            $identity['release'] = (string) $release;
+        }
+
+        $userId = $this->userId();
+
+        if ($userId !== null) {
+            $identity['user_id'] = $userId;
+        }
+
         return $identity;
+    }
+
+    /**
+     * Id of the authenticated user, when there is one and capture is on.
+     *
+     * Only the id: it is enough to count how many users an error reached, and
+     * a name or an e-mail would turn the queue into a store of personal data.
+     * Read at flush time, after the request authenticated, through the
+     * default guard — and never by booting a guard that nothing used.
+     *
+     * @return string|null
+     */
+    protected function userId(): ?string
+    {
+        if (! config('sqs-telemetry.capture.user', true)) {
+            return null;
+        }
+
+        try {
+            if (! app()->bound('auth')) {
+                return null;
+            }
+
+            $id = app('auth')->guard()->id();
+
+            return is_scalar($id) && (string) $id !== '' ? (string) $id : null;
+        } catch (Throwable $e) {
+            // A guard that cannot answer costs the field, never the flush.
+            return null;
+        }
     }
 
     /**

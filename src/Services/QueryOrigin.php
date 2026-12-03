@@ -15,9 +15,11 @@ use Throwable;
  * model and relation when the query went through Eloquent.
  *
  * Reading the stack costs something on every call, so `shouldCapture()`
- * decides per query: the slow ones, and the ones that keep repeating inside
- * one request (the N+1 shape). Arguments on the stack are read only to name
- * a relation; none of them is ever shipped.
+ * decides per query: the slow ones, the ones that keep repeating inside one
+ * request (the N+1 shape), and a random sample of the rest — a 12 ms query
+ * that runs on every request is neither slow nor repeated, and can still be
+ * half of the time spent in the database. Arguments on the stack are read
+ * only to name a relation; none of them is ever shipped.
  */
 class QueryOrigin
 {
@@ -46,9 +48,10 @@ class QueryOrigin
      * Whether this query earns a stack walk.
      *
      * `threshold_ms` of 0 means every query (debugging). Otherwise a query
-     * qualifies when it took at least that long, or when the same SQL has
-     * just run for the `repeat`-th time in this request (and again at every
-     * multiple of it, so a second call site that repeats is seen too).
+     * qualifies when it took at least that long, when the same SQL has just
+     * run for the `repeat`-th time in this request (and again at every
+     * multiple of it, so a second call site that repeats is seen too), or
+     * when it falls in the random sample (`sample_rate`, 0 to 1).
      *
      * @param string $sql
      * @param float $timeMs
@@ -65,7 +68,23 @@ class QueryOrigin
             return true;
         }
 
-        return $repeat > 0 && $count > 0 && $count % $repeat === 0;
+        if ($repeat > 0 && $count > 0 && $count % $repeat === 0) {
+            return true;
+        }
+
+        $rate = (float) config('sqs-telemetry.timeline.db_source_sample_rate', 0.05);
+
+        return $rate > 0 && ($rate >= 1 || $this->roll() < $rate);
+    }
+
+    /**
+     * A number in [0, 1), for the sample.
+     *
+     * @return float
+     */
+    protected function roll(): float
+    {
+        return mt_rand() / (mt_getrandmax() + 1);
     }
 
     /**
@@ -91,6 +110,15 @@ class QueryOrigin
             : debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, self::MAX_DEPTH);
 
         $frames = $this->applicationFrames($trace, $limit);
+        $vendor = false;
+
+        // A query issued by a package, with no application code on the stack
+        // (a scheduled command of a vendor package, a middleware it registers):
+        // naming the package still says where to look.
+        if ($frames === []) {
+            $frames = $this->applicationFrames($trace, $limit, true);
+            $vendor = true;
+        }
 
         if ($frames === []) {
             return [];
@@ -101,6 +129,10 @@ class QueryOrigin
             'source_line' => $frames[0]['line'],
             'source_frames' => $frames,
         ];
+
+        if ($vendor) {
+            $origin['source_vendor'] = true;
+        }
 
         if ($eloquent) {
             try {
@@ -120,17 +152,21 @@ class QueryOrigin
      * and the *next* frame names the function that line belongs to — so the
      * `call` of each frame is read from the one after it.
      *
+     * With `$vendor`, packages count too — everything but the framework and
+     * this package — for stacks with no application code at all.
+     *
      * @param array<int, array<string, mixed>> $trace
      * @param int $limit
+     * @param bool $vendor
      * @return array<int, array{file: string, line: int, call: string|null}>
      */
-    public function applicationFrames(array $trace, int $limit): array
+    public function applicationFrames(array $trace, int $limit, bool $vendor = false): array
     {
         $basePath = rtrim((string) base_path(), '\\/');
         $frames = [];
 
         foreach ($trace as $index => $frame) {
-            if (! isset($frame['file'], $frame['line']) || $this->isSkipped((string) $frame['file'])) {
+            if (! isset($frame['file'], $frame['line']) || $this->isSkipped((string) $frame['file'], $vendor)) {
                 continue;
             }
 
@@ -152,9 +188,10 @@ class QueryOrigin
      * Vendor code, this package and code without a file are not the application.
      *
      * @param string $file
+     * @param bool $vendor Accept packages, but never the framework itself.
      * @return bool
      */
-    protected function isSkipped(string $file): bool
+    protected function isSkipped(string $file, bool $vendor = false): bool
     {
         if (strpos($file, 'eval()') !== false || strpos($file, 'php://') !== false) {
             return true;
@@ -163,7 +200,15 @@ class QueryOrigin
         $normalized = str_replace('\\', '/', $file);
 
         if (strpos($normalized, '/vendor/') !== false) {
-            return true;
+            if (! $vendor) {
+                return true;
+            }
+
+            foreach (['/vendor/laravel/framework/', '/vendor/illuminate/', '/vendor/symfony/', '/vendor/phpunit/', '/vendor/orchestra/'] as $framework) {
+                if (strpos($normalized, $framework) !== false) {
+                    return true;
+                }
+            }
         }
 
         // Installed through a path repository this package is a symlink: PHP

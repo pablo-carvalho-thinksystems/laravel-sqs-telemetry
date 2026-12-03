@@ -195,9 +195,17 @@ explicação:
 SQS_TELEMETRY_TIMELINE_DB_SOURCE=true                # false desliga tudo
 SQS_TELEMETRY_TIMELINE_DB_SOURCE_THRESHOLD_MS=50     # query que levou 50 ms ou mais. 0 = toda query (só para depurar)
 SQS_TELEMETRY_TIMELINE_DB_SOURCE_REPEAT=5            # o mesmo SQL pela 5ª vez na request (e a cada múltiplo de 5): N+1. 0 desliga
+SQS_TELEMETRY_TIMELINE_DB_SOURCE_SAMPLE_RATE=0.05    # amostra aleatória das demais queries (0 a 1). 0 desliga
 SQS_TELEMETRY_TIMELINE_DB_SOURCE_FRAMES=5            # quantos frames da aplicação enviar
 SQS_TELEMETRY_TIMELINE_DB_SOURCE_ELOQUENT=true       # false pula model/relação (pilha mais barata)
 ```
+
+A amostra existe porque uma query de 12 ms que roda em toda request não é lenta
+nem repetida, e ainda assim pode ser a maior parte do tempo de banco: em poucas
+requests a amostra mostra de onde ela vem.
+
+Quando a pilha não tem código da aplicação (query disparada por um pacote), vão
+os frames do pacote, com `source_vendor: true`.
 
 Nenhum argumento da pilha é enviado: eles são lidos só para descobrir o nome da
 relação.
@@ -586,6 +594,7 @@ Todas as opções de timeline podem ser configuradas no arquivo `config/sqs-tele
     'db_source_location' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE', true), // origem da query: pilha, model e relação
     'db_source_threshold_ms' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_THRESHOLD_MS', 50), // 0 = toda query
     'db_source_repeat'   => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_REPEAT', 5), // mesmo SQL repetido na request
+    'db_source_sample_rate' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_SAMPLE_RATE', 0.05), // amostra das demais
     'db_source_frames'   => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_FRAMES', 5),
     'db_source_eloquent' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_ELOQUENT', true),
     'http'               => env('SQS_TELEMETRY_TIMELINE_HTTP', true),

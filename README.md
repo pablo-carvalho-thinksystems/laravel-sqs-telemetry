@@ -174,15 +174,33 @@ muito, suba o nível mínimo:
 SQS_TELEMETRY_MIN_LOG_LEVEL=warning   # padrão: debug (tudo)
 ```
 
-### Backtrace por query
+### Origem das queries
 
-`db_source_location` percorre 50 frames de backtrace **a cada query executada**.
-É barato depurando um punhado de queries e ruinoso em stacks que disparam
-centenas por request, por isso vem **desligado**.
+Um SQL cru não diz qual controller, job ou relação o montou. Com
+`db_source_location` (ligado por padrão) o evento `db_query` leva a origem no
+`context`:
+
+| Campo | O que é |
+|---|---|
+| `source_file`, `source_line` | Primeiro frame da aplicação (fora de `vendor/`). |
+| `source_frames` | Esse frame e quem o chamou, do mais interno para o mais externo. Cada um tem `file`, `line` e `call` (`Classe::método`). |
+| `source_model` | Model do Eloquent que montou a query. |
+| `source_relation`, `source_parent` | Relação carregada e o model dono dela. |
+| `source_lazy` | `true` em lazy load (`$order->items`), `false` em eager load (`with('items')`). |
+
+Ler a pilha a cada query é caro, então ela só é lida nas queries que valem a
+explicação:
 
 ```env
-SQS_TELEMETRY_TIMELINE_DB_SOURCE=true     # ligue só quando for investigar
+SQS_TELEMETRY_TIMELINE_DB_SOURCE=true                # false desliga tudo
+SQS_TELEMETRY_TIMELINE_DB_SOURCE_THRESHOLD_MS=50     # query que levou 50 ms ou mais. 0 = toda query (só para depurar)
+SQS_TELEMETRY_TIMELINE_DB_SOURCE_REPEAT=5            # o mesmo SQL pela 5ª vez na request (e a cada múltiplo de 5): N+1. 0 desliga
+SQS_TELEMETRY_TIMELINE_DB_SOURCE_FRAMES=5            # quantos frames da aplicação enviar
+SQS_TELEMETRY_TIMELINE_DB_SOURCE_ELOQUENT=true       # false pula model/relação (pilha mais barata)
 ```
+
+Nenhum argumento da pilha é enviado: eles são lidos só para descobrir o nome da
+relação.
 
 ## Uso
 
@@ -565,7 +583,11 @@ Todas as opções de timeline podem ser configuradas no arquivo `config/sqs-tele
 'timeline' => [
     'db'                 => env('SQS_TELEMETRY_TIMELINE_DB', true),
     'db_bindings'        => env('SQS_TELEMETRY_TIMELINE_DB_BINDINGS', true), // parâmetros das queries, com credenciais mascaradas
-    'db_source_location' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE', false), // caro: backtrace por query
+    'db_source_location' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE', true), // origem da query: pilha, model e relação
+    'db_source_threshold_ms' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_THRESHOLD_MS', 50), // 0 = toda query
+    'db_source_repeat'   => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_REPEAT', 5), // mesmo SQL repetido na request
+    'db_source_frames'   => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_FRAMES', 5),
+    'db_source_eloquent' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_ELOQUENT', true),
     'http'               => env('SQS_TELEMETRY_TIMELINE_HTTP', true),
     'cache'              => env('SQS_TELEMETRY_TIMELINE_CACHE', true),
     'commands'           => env('SQS_TELEMETRY_TIMELINE_COMMANDS', true),

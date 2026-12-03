@@ -19,6 +19,18 @@ class TimelineContext
     protected $droppedEvents = 0;
 
     /**
+     * How many times each SQL statement ran since the last flush, by hash.
+     *
+     * @var array<string, int>
+     */
+    protected $queryCounts = [];
+
+    /**
+     * Distinct statements counted before counting stops.
+     */
+    const MAX_COUNTED_QUERIES = 2000;
+
+    /**
      * Set the start of the request, clearing any previous state.
      */
     public function startRequest(): void
@@ -95,6 +107,28 @@ class TimelineContext
     }
 
     /**
+     * Count one more run of this SQL and return its total since the last
+     * flush. Returns 0 once too many distinct statements are being tracked.
+     *
+     * @param string $sql
+     * @return int
+     */
+    public function countQuery(string $sql): int
+    {
+        $key = md5($sql);
+
+        if (! isset($this->queryCounts[$key])) {
+            if (count($this->queryCounts) >= self::MAX_COUNTED_QUERIES) {
+                return 0;
+            }
+
+            $this->queryCounts[$key] = 0;
+        }
+
+        return ++$this->queryCounts[$key];
+    }
+
+    /**
      * Get the current timeline events.
      *
      * @return array
@@ -138,5 +172,6 @@ class TimelineContext
     {
         $this->timeline = [];
         $this->droppedEvents = 0;
+        $this->queryCounts = [];
     }
 }

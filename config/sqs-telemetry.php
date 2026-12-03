@@ -298,9 +298,23 @@ return [
     | Configuration for capturing the request timeline (execution times).
     | You can enable or disable specific types of timeline events.
     |
-    | `db_source_location` walks a 50-frame backtrace for every query executed.
-    | That is affordable while debugging a handful of queries and ruinous on a
-    | stack that issues hundreds per request, so it stays off unless asked for.
+    | `db_source_location` says where in the application a query came from:
+    | the first application frames of the call stack (`source_frames`, each
+    | with file, line and Class::method) and, for Eloquent, the model, the
+    | relation and whether it was a lazy load. Reading the stack on every
+    | query is ruinous on a request that issues hundreds, so it is read only
+    | for queries worth explaining:
+    |
+    |   - `db_source_threshold_ms`: the query took at least this long.
+    |     0 reads the stack for every query (debugging only).
+    |   - `db_source_repeat`: the same SQL just ran for the N-th time in this
+    |     request, command or job (and at every multiple of N) — the N+1
+    |     shape, which no time threshold catches. 0 turns this rule off.
+    |
+    | `db_source_frames` is how many application frames are sent.
+    | `db_source_eloquent` off skips the model/relation lookup (a cheaper
+    | stack walk, without objects or arguments). No argument value is ever
+    | shipped: the stack's arguments are read only to name a relation.
     |
     | `db_bindings` ships the values bound to every query, so the consumer can
     | re-run it. Credentials are masked (see `redact` below); everything else
@@ -311,7 +325,11 @@ return [
     'timeline' => [
         'db'          => env('SQS_TELEMETRY_TIMELINE_DB', true),
         'db_bindings' => env('SQS_TELEMETRY_TIMELINE_DB_BINDINGS', true),
-        'db_source_location' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE', false),
+        'db_source_location' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE', true),
+        'db_source_threshold_ms' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_THRESHOLD_MS', 50),
+        'db_source_repeat' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_REPEAT', 5),
+        'db_source_frames' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_FRAMES', 5),
+        'db_source_eloquent' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_ELOQUENT', true),
         'http'        => env('SQS_TELEMETRY_TIMELINE_HTTP', true),
         'cache'       => env('SQS_TELEMETRY_TIMELINE_CACHE', true),
         'commands'    => env('SQS_TELEMETRY_TIMELINE_COMMANDS', true),

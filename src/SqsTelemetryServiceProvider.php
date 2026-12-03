@@ -18,6 +18,7 @@ use Pablocarvalho\SqsTelemetry\Listeners\SqsCommandListener;
 use Pablocarvalho\SqsTelemetry\Listeners\SqsJobListener;
 use Pablocarvalho\SqsTelemetry\Services\ExceptionOrigin;
 use Pablocarvalho\SqsTelemetry\Services\QueryBindingSanitizer;
+use Pablocarvalho\SqsTelemetry\Services\QueryOrigin;
 use Pablocarvalho\SqsTelemetry\Services\RedisSpoolTransport;
 use Pablocarvalho\SqsTelemetry\Services\ReportedExceptions;
 use Pablocarvalho\SqsTelemetry\Services\RequestIdentity;
@@ -71,6 +72,10 @@ class SqsTelemetryServiceProvider extends ServiceProvider
         });
 
         // Built once: the patterns are compiled from config, not per query.
+        $this->app->singleton(QueryOrigin::class, function ($app) {
+            return new QueryOrigin($app->make(TimelineContext::class));
+        });
+
         $this->app->singleton(QueryBindingSanitizer::class, function ($app) {
             $redact = (array) config('sqs-telemetry.redact', []);
             $tableColumns = (array) ($redact['table_columns'] ?? ['sessions' => ['id', 'payload']]);
@@ -354,10 +359,12 @@ class SqsTelemetryServiceProvider extends ServiceProvider
 
                 if (config('sqs-telemetry.timeline.db_source_location', true)) {
                     try {
-                        $source = $this->resolveQuerySource();
-                        if ($source) {
-                            $metadata['source_file'] = $source['file'];
-                            $metadata['source_line'] = $source['line'];
+                        $origin = $this->app->make(QueryOrigin::class);
+
+                        // The stack is read only for queries worth explaining:
+                        // slow ones and ones that keep repeating.
+                        if ($origin->shouldCapture((string) $event->sql, (float) $event->time)) {
+                            $metadata += $origin->resolve();
                         }
                     } catch (\Throwable $e) {
                         // Silently fail to avoid breaking query capture
@@ -753,71 +760,6 @@ class SqsTelemetryServiceProvider extends ServiceProvider
         } catch (Throwable $e) {
             return false;
         }
-    }
-
-    /**
-     * Resolve the application-level source file and line that triggered a database query.
-     * Uses debug_backtrace to find the first frame within the application code.
-     *
-     * @return array|null Returns ['file' => relative_path, 'line' => int] or null.
-     */
-    protected function resolveQuerySource(): ?array
-    {
-        $basePath = base_path();
-        $vendorPath = base_path('vendor') . DIRECTORY_SEPARATOR;
-
-        // Patterns to skip: vendor dir, Laravel framework internals, and this package
-        $skipPatterns = [
-            $vendorPath,
-            DIRECTORY_SEPARATOR . 'vendor' . DIRECTORY_SEPARATOR,
-            // This package itself. Installed through a path repository it is
-            // a symlink, PHP reports the real path, and that path is not
-            // under vendor/ — every query would be attributed to this file.
-            __DIR__ . DIRECTORY_SEPARATOR,
-        ];
-
-        $frames = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 50);
-
-        foreach ($frames as $frame) {
-            if (!isset($frame['file']) || !isset($frame['line'])) {
-                continue;
-            }
-
-            $file = $frame['file'];
-
-            // Skip files matching any skip pattern
-            $skip = false;
-            foreach ($skipPatterns as $pattern) {
-                if (strpos($file, $pattern) !== false) {
-                    $skip = true;
-                    break;
-                }
-            }
-
-            if ($skip) {
-                continue;
-            }
-
-            // Skip PHP internal files (eval'd code, etc.)
-            if (strpos($file, 'eval()') !== false || strpos($file, 'php://') !== false) {
-                continue;
-            }
-
-            // Try to make the path relative to base_path
-            if (strpos($file, $basePath) === 0) {
-                $relativePath = ltrim(str_replace($basePath, '', $file), DIRECTORY_SEPARATOR);
-            } else {
-                // If not inside base_path, use the basename with parent dir for context
-                $relativePath = basename(dirname($file)) . DIRECTORY_SEPARATOR . basename($file);
-            }
-
-            return [
-                'file' => $relativePath,
-                'line' => $frame['line'],
-            ];
-        }
-
-        return null;
     }
 
     /**

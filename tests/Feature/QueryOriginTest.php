@@ -61,6 +61,7 @@ class QueryOriginTest extends TestCase
         config()->set('sqs-telemetry.timeline.db_source_location', true);
         config()->set('sqs-telemetry.timeline.db_source_threshold_ms', 0);
         config()->set('sqs-telemetry.timeline.db_source_repeat', 0);
+        config()->set('sqs-telemetry.timeline.db_source_sample_rate', 0);
         config()->set('sqs-telemetry.timeline.db_source_frames', 5);
         config()->set('sqs-telemetry.timeline.db_source_eloquent', true);
 
@@ -159,6 +160,56 @@ class QueryOriginTest extends TestCase
         }, $this->queries());
 
         $this->assertSame([false, false, true, false, false, true, false], $traced);
+    }
+
+    public function test_a_fast_query_that_is_not_repeated_is_traced_by_the_sample()
+    {
+        config()->set('sqs-telemetry.timeline.db_source_threshold_ms', 60000);
+        config()->set('sqs-telemetry.timeline.db_source_sample_rate', 1);
+
+        (new OriginRepository())->names();
+
+        $this->assertSame(OriginRepository::class . '::names', $this->queries()[0]['source_frames'][0]['call']);
+    }
+
+    public function test_the_sample_takes_roughly_its_share_of_the_queries()
+    {
+        config()->set('sqs-telemetry.timeline.db_source_threshold_ms', 60000);
+        config()->set('sqs-telemetry.timeline.db_source_sample_rate', 0.5);
+        config()->set('sqs-telemetry.limits.max_timeline_events', 1000);
+
+        $origin = $this->app->make(\Pablocarvalho\SqsTelemetry\Services\QueryOrigin::class);
+        $taken = 0;
+
+        mt_srand(7);
+
+        for ($i = 0; $i < 400; $i++) {
+            $taken += $origin->shouldCapture('select ' . $i, 1.0) ? 1 : 0;
+        }
+
+        mt_srand();
+
+        $this->assertGreaterThan(140, $taken);
+        $this->assertLessThan(260, $taken);
+    }
+
+    public function test_a_stack_without_application_code_falls_back_to_the_package_frames()
+    {
+        $origin = $this->app->make(\Pablocarvalho\SqsTelemetry\Services\QueryOrigin::class);
+        // Fora do base_path do testbench, que fica ele mesmo dentro de vendor/.
+        $base = '/srv/app';
+
+        $trace = [
+            ['file' => $base . '/vendor/laravel/framework/src/Illuminate/Database/Connection.php', 'line' => 10, 'function' => 'run', 'class' => 'Illuminate\\Database\\Connection'],
+            ['file' => $base . '/vendor/acme/audit/src/Recorder.php', 'line' => 42, 'function' => 'select', 'class' => 'Illuminate\\Database\\Connection'],
+            ['file' => $base . '/vendor/laravel/framework/src/Illuminate/Console/Command.php', 'line' => 99, 'function' => 'record', 'class' => 'Acme\\Audit\\Recorder'],
+        ];
+
+        $this->assertSame([], $origin->applicationFrames($trace, 5));
+        $this->assertSame(
+            [['file' => 'src/Recorder.php', 'line' => 42, 'call' => 'Acme\\Audit\\Recorder::record']],
+            $origin->applicationFrames($trace, 5, true)
+        );
     }
 
     public function test_the_repetition_count_starts_over_with_the_timeline()

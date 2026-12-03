@@ -310,6 +310,13 @@ return [
     |   - `db_source_repeat`: the same SQL just ran for the N-th time in this
     |     request, command or job (and at every multiple of N) — the N+1
     |     shape, which no time threshold catches. 0 turns this rule off.
+    |   - `db_source_sample_rate`: a random share (0 to 1) of every other
+    |     query. A 12 ms query that runs on every request is neither slow
+    |     nor repeated, and can still be most of the database time; over a
+    |     few requests the sample names where it comes from. 0 turns it off.
+    |
+    | When the stack has no application code (a query issued by a package),
+    | the package frames are sent instead, with `source_vendor` set.
     |
     | `db_source_frames` is how many application frames are sent.
     | `db_source_eloquent` off skips the model/relation lookup (a cheaper
@@ -328,6 +335,7 @@ return [
         'db_source_location' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE', true),
         'db_source_threshold_ms' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_THRESHOLD_MS', 50),
         'db_source_repeat' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_REPEAT', 5),
+        'db_source_sample_rate' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_SAMPLE_RATE', 0.05),
         'db_source_frames' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_FRAMES', 5),
         'db_source_eloquent' => env('SQS_TELEMETRY_TIMELINE_DB_SOURCE_ELOQUENT', true),
         'http'        => env('SQS_TELEMETRY_TIMELINE_HTTP', true),

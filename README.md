@@ -159,11 +159,24 @@ SQS_TELEMETRY_MAX_MESSAGE_BYTES=240000
 
 Quando a timeline é cortada, um evento `timeline_truncated` entra no lugar com a
 contagem do que foi descartado — uma timeline truncada que não avisa se lê como
-uma timeline completa. Se ainda assim a mensagem não couber, os campos mais
-pesados (`timeline`, `payload`, `headers`, `ai_resolution_report`, `context`,
-`stack_trace`) são descartados em ordem; se nem assim couber, strings longas
-(a `message` de um log gigante, por exemplo) são cortadas. A mensagem sai com
-`truncated_fields` listando o que foi mexido.
+uma timeline completa.
+
+Se ainda assim a mensagem passar de `max_message_bytes`, a timeline emagrece
+antes de qualquer campo ser descartado, porque a request pesada demais para
+enviar é justamente a que alguém vai querer ler:
+
+1. a origem de uma query (`source_*`) fica só na primeira vez em que ela aparece
+   vinda daquele ponto do código — num N+1, a mesma pilha repetida duzentas
+   vezes é quase todo o peso (`truncated_fields: timeline.origins`);
+2. se não bastar, os eventos são cortados a partir de onde o espaço acaba, e o
+   `timeline_truncated` conta o que ficou de fora (`timeline.events`). Início,
+   fim e exceptions nunca são cortados.
+
+Só quando o peso não está na timeline os campos mais pesados (`timeline`,
+`payload`, `headers`, `ai_resolution_report`, `context`, `stack_trace`) são
+descartados em ordem; se nem assim couber, strings longas (a `message` de um
+log gigante, por exemplo) são cortadas. A mensagem sai com `truncated_fields`
+listando o que foi mexido.
 
 ### Volume de logs
 

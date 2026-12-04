@@ -26,6 +26,17 @@ class SqsClientService implements Transport
     const TRUNCATED_STRING_BYTES = 2000;
 
     /**
+     * Timeline events that are never cut: they say how the run began and
+     * ended, and what broke.
+     *
+     * @var array<int, string>
+     */
+    protected $landmarks = [
+        'request_start', 'response_sent', 'job_start', 'job_finished',
+        'command_start', 'command_finished', 'exception', 'timeline_truncated',
+    ];
+
+    /**
      * @var SqsClient|null
      */
     protected $client;
@@ -375,6 +386,10 @@ class SqsClientService implements Transport
     /**
      * Encode a message, shedding its bulkiest fields until it fits.
      *
+     * The timeline is slimmed before anything is dropped whole: the request
+     * too heavy to ship is the one somebody will want to read, and a timeline
+     * cut short still explains more than none (see `fitTimeline()`).
+     *
      * Shedding alone is not enough for a message whose weight sits in a field
      * that cannot be dropped — a log line with a 300 KB `message`. Those have
      * their long strings cut, so that what cannot ship whole still ships.
@@ -393,6 +408,12 @@ class SqsClientService implements Transport
 
         if ($maxBytes <= 0 || strlen($body) <= $maxBytes) {
             return $body;
+        }
+
+        $slim = $this->fitTimeline($message, $maxBytes);
+
+        if ($slim !== null) {
+            return $slim;
         }
 
         foreach ($this->sheddable as $field) {
@@ -427,6 +448,153 @@ class SqsClientService implements Transport
                 $message = $this->markTruncated($message, (string) $field);
             }
         }
+
+        $body = $this->encode($message);
+
+        return $body !== null && strlen($body) <= $maxBytes ? $body : null;
+    }
+
+    /**
+     * Make an oversized message fit by slimming its timeline, in two steps.
+     *
+     * First the origin of a query (`source_*`) is kept only where that query
+     * shows up for the first time from that call site: in an N+1, the same
+     * stack repeated two hundred times is most of the weight and says nothing
+     * new. If that is not enough, events are cut from the point where the room
+     * runs out, and a `timeline_truncated` event counts what was left behind.
+     * The landmarks (start, end, exceptions) always stay.
+     *
+     * @param array $message
+     * @param int $maxBytes
+     * @return string|null The encoded message, or null when the timeline is not what weighs.
+     */
+    protected function fitTimeline(array $message, int $maxBytes): ?string
+    {
+        $timeline = $message['timeline'] ?? null;
+
+        if (! is_array($timeline) || count($timeline) < 2) {
+            return null;
+        }
+
+        $timeline = array_values($timeline);
+        $seen = [];
+        $slimmed = false;
+
+        foreach ($timeline as $index => $event) {
+            if (! is_array($event) || ! is_array($event['context'] ?? null) || ! isset($event['context']['source_frames'])) {
+                continue;
+            }
+
+            $key = md5(($event['description'] ?? '') . '|' . json_encode($event['context']['source_frames']));
+
+            if (! isset($seen[$key])) {
+                $seen[$key] = true;
+
+                continue;
+            }
+
+            foreach (array_keys($event['context']) as $name) {
+                if (strpos((string) $name, 'source_') === 0) {
+                    unset($timeline[$index]['context'][$name]);
+                }
+            }
+
+            $slimmed = true;
+        }
+
+        if ($slimmed) {
+            $message['timeline'] = $timeline;
+            $message = $this->markTruncated($message, 'timeline.origins');
+
+            $body = $this->encode($message);
+
+            if ($body === null) {
+                return null;
+            }
+
+            if (strlen($body) <= $maxBytes) {
+                return $body;
+            }
+        }
+
+        // What the message weighs with no event at all, plus room for the
+        // marker and for the event that counts the cut.
+        $empty = $this->encode(array_merge($this->markTruncated($message, 'timeline.events'), ['timeline' => []]));
+
+        if ($empty === null) {
+            return null;
+        }
+
+        $room = $maxBytes - strlen($empty) - 400;
+        $sizes = [];
+
+        foreach ($timeline as $index => $event) {
+            $encoded = $this->encode(['e' => $event]);
+
+            if ($encoded === null) {
+                return null;
+            }
+
+            $sizes[$index] = strlen($encoded);
+
+            if (is_array($event) && in_array($event['type'] ?? null, $this->landmarks, true)) {
+                $room -= $sizes[$index];
+            }
+        }
+
+        if ($room < 0) {
+            return null;
+        }
+
+        $kept = [];
+        $dropped = 0;
+        $full = false;
+        $marker = null;
+
+        foreach ($timeline as $index => $event) {
+            $type = is_array($event) ? ($event['type'] ?? null) : null;
+
+            if ($type === 'timeline_truncated') {
+                // The cap on the number of events already left some behind.
+                $marker = $event;
+                $dropped += (int) ($event['context']['dropped'] ?? 0);
+
+                continue;
+            }
+
+            if (in_array($type, $this->landmarks, true)) {
+                $kept[] = $event;
+
+                continue;
+            }
+
+            if (! $full && $sizes[$index] <= $room) {
+                $room -= $sizes[$index];
+                $kept[] = $event;
+
+                continue;
+            }
+
+            // Once one event is left out, so is everything after it: what is
+            // kept reads as the run up to that point, with no holes.
+            $full = true;
+            $dropped++;
+        }
+
+        if ($dropped === 0) {
+            return null;
+        }
+
+        $kept[] = [
+            'type' => 'timeline_truncated',
+            'description' => "Timeline truncated: {$dropped} event(s) dropped",
+            'duration_ms' => 0.0,
+            'context' => ['dropped' => $dropped, 'reason' => 'message_size'],
+            'timestamp' => is_array($marker) && isset($marker['timestamp']) ? $marker['timestamp'] : TimelineContext::timestamp(),
+        ];
+
+        $message['timeline'] = $kept;
+        $message = $this->markTruncated($message, 'timeline.events');
 
         $body = $this->encode($message);
 
